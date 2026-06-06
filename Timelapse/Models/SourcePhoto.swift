@@ -6,8 +6,9 @@
 import Foundation
 import CoreGraphics
 
-/// Photo source sélectionnée pour un montage (transitoire, non persisté).
-nonisolated struct SourcePhoto: Identifiable, Sendable {
+/// Photo source sélectionnée pour un montage. Persistée dans les projets
+/// TimeFace (JSON via Codable).
+nonisolated struct SourcePhoto: Identifiable, Sendable, Codable, Equatable {
     /// PHAsset localIdentifier.
     let id: String
     let creationDate: Date?

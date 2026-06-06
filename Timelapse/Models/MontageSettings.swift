@@ -8,13 +8,13 @@ import CoreGraphics
 
 /// Réglages d'un montage. Reprend les paramètres du pipeline Python
 /// (fps, ordre, closeness/zoom progressif, taille de sortie).
-nonisolated struct MontageSettings: Sendable, Equatable {
-    enum Order: String, CaseIterable, Sendable {
+nonisolated struct MontageSettings: Sendable, Equatable, Codable {
+    enum Order: String, CaseIterable, Sendable, Codable {
         case selection      // ordre de sélection ("tel quel")
         case chronological  // par date de prise de vue
     }
 
-    enum ExportFormat: String, CaseIterable, Sendable {
+    enum ExportFormat: String, CaseIterable, Sendable, Codable {
         case mp4
         case gif
     }

@@ -14,7 +14,7 @@ struct ContentView: View {
             Tab("Personnes", systemImage: "person.2") {
                 PeopleListView()
             }
-            Tab("Montage", systemImage: "film.stack") {
+            Tab("TimeFaces", systemImage: "film.stack") {
                 MontageFlowView()
             }
         }
@@ -25,5 +25,5 @@ struct ContentView: View {
 
 #Preview {
     ContentView()
-        .modelContainer(for: [Person.self, ReferenceFace.self], inMemory: true)
+        .modelContainer(for: [Person.self, ReferenceFace.self, TimeFaceProject.self], inMemory: true)
 }

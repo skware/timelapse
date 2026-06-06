@@ -14,6 +14,6 @@ struct TimelapseApp: App {
         WindowGroup {
             ContentView()
         }
-        .modelContainer(for: [Person.self, ReferenceFace.self])
+        .modelContainer(for: [Person.self, ReferenceFace.self, TimeFaceProject.self])
     }
 }

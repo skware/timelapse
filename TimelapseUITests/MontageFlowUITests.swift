@@ -52,9 +52,19 @@ final class MontageFlowUITests: XCTestCase {
         snap(app, "04-person-references")
         app.navigationBars.buttons.firstMatch.tap()  // back
 
-        // --- Onglet Montage
-        app.tabBars.buttons["Montage"].tap()
-        snap(app, "05-montage-form")
+        // --- Onglet TimeFaces : ouvrir un projet (nouveau ou existant)
+        app.tabBars.buttons["TimeFaces"].tap()
+        snap(app, "05-timeface-list")
+        if app.cells.firstMatch.waitForExistence(timeout: 2) {
+            tapCenter(app.cells.firstMatch)  // recharge le TimeFace existant
+        } else {
+            let newButton = app.buttons.matching(
+                NSPredicate(format: "label CONTAINS 'Nouveau TimeFace'")
+            ).firstMatch
+            XCTAssertTrue(newButton.waitForExistence(timeout: 3), "bouton Nouveau TimeFace absent")
+            tapCenter(newButton)
+        }
+        snap(app, "05b-timeface-editor")
 
         // Sélectionner la personne dans le Picker (tap par coordonnées :
         // les éléments de Form sont parfois signalés non-hittables)

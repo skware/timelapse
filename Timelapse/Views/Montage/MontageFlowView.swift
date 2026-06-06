@@ -2,146 +2,99 @@
 //  MontageFlowView.swift
 //  Timelapse
 //
-//  Flux de création de montage : personne → photos sources → réglages → génération.
+//  Onglet TimeFaces : liste des projets persistés (personne + photos
+//  sources + réglages) et navigation vers l'éditeur. Un TimeFace se
+//  recharge tel quel — plus besoin de tout re-sélectionner.
 //
 
 import SwiftUI
 import SwiftData
-import Photos
 
 struct MontageFlowView: View {
-    @Query(sort: \Person.createdAt) private var people: [Person]
-    @State private var selectedPerson: Person?
-    @State private var sources: [SourcePhoto] = []
-    @State private var settings = MontageSettings()
-    @State private var viewModel = MontageBuilderViewModel()
-    @State private var isShowingPicker = false
-    @State private var isShowingResult = false
-    @State private var permissionDenied = false
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \TimeFaceProject.updatedAt, order: .reverse) private var projects: [TimeFaceProject]
+    @State private var path: [TimeFaceProject] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
-                if people.isEmpty {
-                    ContentUnavailableView(
-                        "Créez d'abord une personne",
-                        systemImage: "person.crop.circle.badge.plus",
-                        description: Text("Dans l'onglet Personnes, créez une personne avec quelques photos de référence de son visage.")
-                    )
+                if projects.isEmpty {
+                    ContentUnavailableView {
+                        Label("Aucun TimeFace", systemImage: "film.stack")
+                    } description: {
+                        Text("Un TimeFace garde la personne suivie, les photos sources et les réglages d'un montage. Créez-en un pour commencer.")
+                    } actions: {
+                        Button("Nouveau TimeFace", systemImage: "plus") {
+                            createProject()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else {
-                    form
+                    List {
+                        ForEach(projects) { project in
+                            NavigationLink(value: project) {
+                                TimeFaceRow(project: project)
+                            }
+                        }
+                        .onDelete(perform: deleteProjects)
+                    }
                 }
             }
-            .navigationTitle("Nouveau montage")
-        }
-        .sheet(isPresented: $isShowingPicker) {
-            SourcePhotoPickerView { picked in
-                sources = picked
-                isShowingPicker = false
+            .navigationTitle("TimeFaces")
+            .navigationDestination(for: TimeFaceProject.self) { project in
+                TimeFaceEditorView(project: project)
             }
-            .ignoresSafeArea()
-        }
-        .fullScreenCover(isPresented: $isShowingResult) {
-            MontageProgressView(viewModel: viewModel)
-        }
-        .alert("Accès à la photothèque refusé", isPresented: $permissionDenied) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Autorisez l'accès aux photos dans Réglages > Confidentialité pour créer un montage.")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Nouveau TimeFace", systemImage: "plus") {
+                        createProject()
+                    }
+                }
+            }
         }
     }
 
-    private var form: some View {
-        Form {
-            Section("Personne") {
-                Picker("Visage à suivre", selection: $selectedPerson) {
-                    Text("Choisir…").tag(Person?.none)
-                    ForEach(people) { person in
-                        Text(person.name).tag(Optional(person))
-                    }
-                }
-                if let person = selectedPerson, person.references.isEmpty {
-                    Label("Cette personne n'a pas encore de photo de référence.", systemImage: "exclamationmark.triangle")
-                        .font(.footnote)
+    private func createProject() {
+        let number = projects.count + 1
+        let project = TimeFaceProject(name: "TimeFace \(number)")
+        modelContext.insert(project)
+        path = [project]
+    }
+
+    private func deleteProjects(at offsets: IndexSet) {
+        for index in offsets {
+            modelContext.delete(projects[index])
+        }
+    }
+}
+
+private struct TimeFaceRow: View {
+    let project: TimeFaceProject
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(project.name)
+                .font(.headline)
+            HStack(spacing: 6) {
+                if let person = project.person {
+                    Label(person.name, systemImage: "person.crop.circle")
+                } else {
+                    Label("Personne à choisir", systemImage: "person.crop.circle.badge.questionmark")
                         .foregroundStyle(.orange)
                 }
+                Text("·")
+                Text("^[\(project.sources.count) photo](inflect: true)")
+                Text("·")
+                Text(project.updatedAt, format: .dateTime.day().month().hour().minute())
             }
-
-            Section("Photos sources") {
-                Button {
-                    Task {
-                        let status = await PhotoLibraryPermissions.ensureReadWrite()
-                        if status == .authorized || status == .limited {
-                            isShowingPicker = true
-                        } else {
-                            permissionDenied = true
-                        }
-                    }
-                } label: {
-                    Label(
-                        sources.isEmpty
-                            ? "Sélectionner des photos"
-                            : "^[\(sources.count) photo sélectionnée](inflect: true)",
-                        systemImage: "photo.on.rectangle.angled"
-                    )
-                }
-                if !sources.isEmpty {
-                    Text("Le visage de la personne sera recherché dans chaque photo ; celles où il n'est pas reconnu seront écartées.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            MontageSettingsSection(settings: $settings)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
         }
-        // Bouton toujours visible (pas enfoui en bas du formulaire),
-        // avec la raison du blocage affichée quand il est désactivé.
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 8) {
-                if let reason = blockingReason {
-                    Text(reason)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                Button {
-                    guard let person = selectedPerson else { return }
-                    isShowingResult = true
-                    Task {
-                        await viewModel.run(person: person, sources: sources, settings: settings)
-                    }
-                } label: {
-                    Label("Générer le montage", systemImage: "wand.and.stars")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(blockingReason != nil)
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
-        }
-    }
-
-    /// Raison pour laquelle « Générer » est indisponible (nil = prêt).
-    private var blockingReason: String? {
-        guard let person = selectedPerson else {
-            return "Choisissez d'abord la personne à suivre."
-        }
-        if person.references.isEmpty {
-            return "Ajoutez des photos de référence à \(person.name) dans l'onglet Personnes."
-        }
-        if sources.isEmpty {
-            return "Sélectionnez les photos sources du montage."
-        }
-        if viewModel.phase.isRunning {
-            return "Génération en cours…"
-        }
-        return nil
+        .padding(.vertical, 2)
     }
 }
 
 #Preview {
     MontageFlowView()
-        .modelContainer(for: [Person.self, ReferenceFace.self], inMemory: true)
+        .modelContainer(for: [Person.self, ReferenceFace.self, TimeFaceProject.self], inMemory: true)
 }
