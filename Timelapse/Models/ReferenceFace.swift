@@ -5,6 +5,16 @@
 
 import Foundation
 import SwiftData
+import CoreGraphics
+
+/// Géométrie du visage détecté dans une photo de référence — coordonnées
+/// NORMALISÉES [0,1], repère top-left (valables pour l'image stockée comme
+/// pour sa vignette, qui partagent le même cadrage).
+nonisolated struct ReferenceFaceGeometry: Codable, Sendable, Equatable {
+    var boundingBox: CGRect
+    var subjectLeftEye: CGPoint
+    var subjectRightEye: CGPoint
+}
 
 /// Une photo de référence d'une personne. On stocke une copie JPEG réduite
 /// (indépendante des permissions photothèque) + une vignette pour l'UI,
@@ -21,7 +31,20 @@ final class ReferenceFace {
     @Attribute(.externalStorage) var thumbnailData: Data?
     /// Embedding 512D L2-normalisé du visage (EmbeddingCodec), nil tant que non calculé.
     var embedding: Data?
+    /// Géométrie du visage détecté (ReferenceFaceGeometry en JSON), pour
+    /// visualiser la position du visage utilisé.
+    var faceGeometryData: Data?
     var person: Person?
+
+    var faceGeometry: ReferenceFaceGeometry? {
+        get {
+            guard let faceGeometryData else { return nil }
+            return try? JSONDecoder().decode(ReferenceFaceGeometry.self, from: faceGeometryData)
+        }
+        set {
+            faceGeometryData = newValue.flatMap { try? JSONEncoder().encode($0) }
+        }
+    }
 
     init(assetLocalIdentifier: String? = nil, imageData: Data? = nil, thumbnailData: Data? = nil) {
         self.id = UUID()

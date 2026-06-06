@@ -32,14 +32,24 @@ nonisolated enum FaceRecognitionService {
 @MainActor
 enum PersonPrototypeBuilder {
 
+    /// Résultat d'analyse d'une photo de référence.
+    nonisolated struct ReferenceAnalysis: Sendable {
+        let embedding: [Float]
+        let geometry: ReferenceFaceGeometry
+    }
+
     /// Retourne le prototype (décodé) de la personne, en recalculant ce qui manque.
     /// nil si aucune référence n'a de visage exploitable.
     @discardableResult
     static func updatePrototype(for person: Person) async -> [Float]? {
-        for reference in person.references where reference.embedding == nil {
+        // embedding nil = jamais analysée (ou sans visage) ; embedding présent
+        // mais géométrie absente = référence d'une version antérieure → migrer.
+        for reference in person.references
+        where reference.embedding == nil || reference.faceGeometryData == nil {
             guard let imageData = reference.imageData else { continue }
-            if let embedding = await computeEmbedding(imageData: imageData) {
-                reference.embedding = EmbeddingCodec.encode(embedding)
+            if let analysis = await analyzeReference(imageData: imageData) {
+                reference.embedding = EmbeddingCodec.encode(analysis.embedding)
+                reference.faceGeometry = analysis.geometry
             }
         }
         let embeddings = person.references.compactMap { ref in
@@ -53,21 +63,43 @@ enum PersonPrototypeBuilder {
         return prototype
     }
 
-    /// Détecte le plus grand visage de l'image et calcule son embedding
-    /// (équivalent extract_embeddings avec allow_single_face_per_photo=True).
+    /// Détecte le plus grand visage de l'image, calcule son embedding
+    /// (équivalent extract_embeddings avec allow_single_face_per_photo=True)
+    /// et sa géométrie normalisée (pour visualisation).
     /// `@concurrent` : s'exécute sur l'executor global, jamais sur le main.
     @concurrent
-    nonisolated static func computeEmbedding(imageData: Data) async -> [Float]? {
+    nonisolated static func analyzeReference(imageData: Data) async -> ReferenceAnalysis? {
         guard let cgImage = ImageProcessing.cgImage(from: imageData),
               let faces = try? FaceDetectionService.detectFaces(in: cgImage),
               let largest = faces.max(by: {
                   $0.boundingBox.width * $0.boundingBox.height
                       < $1.boundingBox.width * $1.boundingBox.height
-              })
+              }),
+              let embedding = try? await FaceEmbeddingService.shared.embedding(
+                  for: largest,
+                  in: CIImage(cgImage: cgImage)
+              )
         else { return nil }
-        return try? await FaceEmbeddingService.shared.embedding(
-            for: largest,
-            in: CIImage(cgImage: cgImage)
+
+        let width = CGFloat(cgImage.width)
+        let height = CGFloat(cgImage.height)
+        let geometry = ReferenceFaceGeometry(
+            boundingBox: CGRect(
+                x: largest.boundingBox.minX / width,
+                y: largest.boundingBox.minY / height,
+                width: largest.boundingBox.width / width,
+                height: largest.boundingBox.height / height
+            ),
+            subjectLeftEye: CGPoint(x: largest.subjectLeftEye.x / width,
+                                    y: largest.subjectLeftEye.y / height),
+            subjectRightEye: CGPoint(x: largest.subjectRightEye.x / width,
+                                     y: largest.subjectRightEye.y / height)
         )
+        return ReferenceAnalysis(embedding: embedding, geometry: geometry)
+    }
+
+    /// Embedding seul (tests, prototypes ad hoc).
+    nonisolated static func computeEmbedding(imageData: Data) async -> [Float]? {
+        await analyzeReference(imageData: imageData)?.embedding
     }
 }
