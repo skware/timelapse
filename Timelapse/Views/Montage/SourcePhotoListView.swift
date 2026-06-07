@@ -23,6 +23,7 @@ struct SourcePhotoListView: View {
     private var threshold: Float { settings.matchThreshold }
 
     @State private var isShowingPicker = false
+    @State private var isShowingAlbumPicker = false
     /// Photos en cours d'analyse (détection + embeddings), par identifiant.
     @State private var analyzingIDs: Set<String> = []
     /// Photo affichée en plein écran (tap sur la vignette).
@@ -130,8 +131,15 @@ struct SourcePhotoListView: View {
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("Ajouter des photos", systemImage: "plus") {
-                    isShowingPicker = true
+                Menu {
+                    Button("Ajouter des photos", systemImage: "photo.on.rectangle") {
+                        isShowingPicker = true
+                    }
+                    Button("Ajouter un album", systemImage: "rectangle.stack") {
+                        isShowingAlbumPicker = true
+                    }
+                } label: {
+                    Label("Ajouter", systemImage: "plus")
                 }
             }
         }
@@ -150,6 +158,17 @@ struct SourcePhotoListView: View {
                 Task { await analyzePendingSources() }
             }
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $isShowingAlbumPicker) {
+            AlbumPickerView { picked in
+                // Fusion : ajoute les photos de l'album absentes de la sélection
+                let existing = Set(sources.map(\.id))
+                let additions = picked.filter { !existing.contains($0.id) }
+                guard !additions.isEmpty else { return }
+                sources.append(contentsOf: additions)
+                reindex()
+                Task { await analyzePendingSources() }
+            }
         }
     }
 

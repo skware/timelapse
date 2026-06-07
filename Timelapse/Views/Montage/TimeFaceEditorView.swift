@@ -21,6 +21,7 @@ struct TimeFaceEditorView: View {
 
     @State private var viewModel = MontageBuilderViewModel()
     @State private var isShowingPicker = false
+    @State private var isShowingAlbumPicker = false
     @State private var isShowingResult = false
     @State private var permissionDenied = false
     /// Analyse des visages en cours après import : (fait, total). nil = aucune.
@@ -55,16 +56,14 @@ struct TimeFaceEditorView: View {
             Section("Photos sources") {
                 if sources.isEmpty {
                     Button {
-                        Task {
-                            let status = await PhotoLibraryPermissions.ensureReadWrite()
-                            if status == .authorized || status == .limited {
-                                isShowingPicker = true
-                            } else {
-                                permissionDenied = true
-                            }
-                        }
+                        requestLibraryAccess { isShowingPicker = true }
                     } label: {
-                        Label("Sélectionner des photos", systemImage: "photo.on.rectangle.angled")
+                        Label("Choisir des photos", systemImage: "photo.on.rectangle.angled")
+                    }
+                    Button {
+                        requestLibraryAccess { isShowingAlbumPicker = true }
+                    } label: {
+                        Label("Importer un album", systemImage: "rectangle.stack")
                     }
                 }
 
@@ -128,17 +127,14 @@ struct TimeFaceEditorView: View {
         .sheet(isPresented: $isShowingPicker) {
             SourcePhotoPickerView { picked in
                 isShowingPicker = false
-                guard !picked.isEmpty else { return }
-                // Conserve les analyses des photos déjà connues
-                let known = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.analysis) })
-                sources = picked.map { source in
-                    var source = source
-                    source.analysis = known[source.id] ?? nil
-                    return source
-                }
-                Task { await analyzePendingSources() }
+                replaceSources(with: picked)
             }
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $isShowingAlbumPicker) {
+            AlbumPickerView { picked in
+                replaceSources(with: picked)
+            }
         }
         .fullScreenCover(isPresented: $isShowingResult) {
             MontageProgressView(viewModel: viewModel)
@@ -167,6 +163,30 @@ struct TimeFaceEditorView: View {
             guard let best = source.bestMatch(identity: identity) else { return true }
             return best.score < settings.matchThreshold
         }
+    }
+
+    /// Demande l'accès photothèque puis exécute l'action (ou alerte).
+    private func requestLibraryAccess(then action: @escaping @MainActor () -> Void) {
+        Task {
+            let status = await PhotoLibraryPermissions.ensureReadWrite()
+            if status == .authorized || status == .limited {
+                action()
+            } else {
+                permissionDenied = true
+            }
+        }
+    }
+
+    /// Remplace la sélection en conservant les analyses des photos connues.
+    private func replaceSources(with picked: [SourcePhoto]) {
+        guard !picked.isEmpty else { return }
+        let known = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.analysis) })
+        sources = picked.map { source in
+            var source = source
+            source.analysis = known[source.id] ?? nil
+            return source
+        }
+        Task { await analyzePendingSources() }
     }
 
     /// Détection + embeddings des photos pas encore analysées (à l'import,

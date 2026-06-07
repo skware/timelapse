@@ -88,7 +88,7 @@ final class MontageFlowUITests: XCTestCase {
         // - projet neuf → bouton « Sélectionner des photos » dans l'éditeur
         // - projet existant → liste des photos puis bouton « + »
         let selectButton = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS 'Sélectionner des photos'")
+            NSPredicate(format: "label CONTAINS 'Choisir des photos'")
         ).firstMatch
         if selectButton.waitForExistence(timeout: 3) {
             tapCenter(selectButton)
@@ -101,8 +101,12 @@ final class MontageFlowUITests: XCTestCase {
             ).firstMatch
             XCTAssertTrue(existingLink.waitForExistence(timeout: 5), "ni sélection ni liste de photos")
             tapCenter(existingLink)
+            // le « + » est un menu : Ajouter des photos / Ajouter un album
+            let menuButton = app.navigationBars.buttons["Ajouter"]
+            XCTAssertTrue(menuButton.waitForExistence(timeout: 5), "bouton + absent de la liste")
+            tapCenter(menuButton)
             let addButton = app.buttons["Ajouter des photos"]
-            XCTAssertTrue(addButton.waitForExistence(timeout: 5), "bouton + absent de la liste")
+            XCTAssertTrue(addButton.waitForExistence(timeout: 3), "option photos absente du menu")
             tapCenter(addButton)
             // photos déjà présélectionnées → valider sans re-taper (toggle)
             try confirmPicker(app, label: "sources-plus")
