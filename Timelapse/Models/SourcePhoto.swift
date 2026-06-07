@@ -6,14 +6,49 @@
 import Foundation
 import CoreGraphics
 
+/// Un visage détecté dans une photo source, persisté avec son embedding :
+/// le matching (quelle personne ? quel score ?) se recalcule au vol contre
+/// le prototype courant, sans re-détection.
+nonisolated struct AnalyzedFace: Codable, Sendable, Equatable {
+    var geometry: ReferenceFaceGeometry
+    /// Embedding 512D L2-normalisé (EmbeddingCodec).
+    var embedding: Data
+
+    var decodedEmbedding: [Float] { EmbeddingCodec.decode(embedding) }
+}
+
+/// Résultat de l'analyse d'une photo source (faite à l'import).
+nonisolated struct SourceFaceAnalysis: Codable, Sendable, Equatable {
+    /// Tous les visages détectés (vide = aucun visage).
+    var faces: [AnalyzedFace]
+    /// Ratio largeur/hauteur de l'image (nil sur les analyses antérieures).
+    var aspectRatio: CGFloat?
+}
+
 /// Photo source sélectionnée pour un montage. Persistée dans les projets
 /// TimeFace (JSON via Codable).
 nonisolated struct SourcePhoto: Identifiable, Sendable, Codable, Equatable {
     /// PHAsset localIdentifier.
     let id: String
     let creationDate: Date?
-    /// Position dans l'ordre de sélection (fallback de tri si pas de date).
-    let selectionIndex: Int
+    /// Position dans l'ordre manuel (réordonnable dans la liste).
+    var selectionIndex: Int
+    /// Analyse des visages, calculée à l'import (nil = pas encore analysée).
+    var analysis: SourceFaceAnalysis?
+
+    init(id: String, creationDate: Date?, selectionIndex: Int, analysis: SourceFaceAnalysis? = nil) {
+        self.id = id
+        self.creationDate = creationDate
+        self.selectionIndex = selectionIndex
+        self.analysis = analysis
+    }
+
+    /// Meilleur visage de la photo face à une identité : (visage, similarité).
+    func bestMatch(identity: PersonIdentity) -> (face: AnalyzedFace, score: Float)? {
+        analysis?.faces
+            .map { (face: $0, score: identity.score(for: $0.decodedEmbedding)) }
+            .max { $0.score < $1.score }
+    }
 }
 
 /// Photo source dans laquelle le visage de la personne cible a été reconnu.

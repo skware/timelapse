@@ -11,18 +11,35 @@ import Foundation
 import CoreGraphics
 import CoreImage
 
-nonisolated enum FaceRecognitionService {
+/// Identité d'une personne pour le matching : prototype (moyenne L2-normalisée
+/// des références) + embeddings individuels des références.
+///
+/// Le score d'un candidat = max(cosinus au prototype, meilleur cosinus à une
+/// référence individuelle) : le prototype lisse le bruit quand les références
+/// se ressemblent, le max par référence reconnaît chaque « époque » du visage
+/// quand elles diffèrent (enfant/adulte, avant/après barbe…).
+nonisolated struct PersonIdentity: Sendable, Equatable {
+    let prototype: [Float]
+    let referenceEmbeddings: [[Float]]
 
-    /// Parmi les visages candidats d'une photo, retourne celui qui ressemble
-    /// le plus au prototype (meilleur score), ou nil si aucun candidat.
-    /// Le seuil d'acceptation est appliqué par l'appelant (réglable).
-    static func bestMatch(
-        candidates: [(face: DetectedFace, embedding: [Float])],
-        prototype: [Float]
-    ) -> (face: DetectedFace, score: Float)? {
-        candidates
-            .map { (face: $0.face, score: EmbeddingCodec.cosineSimilarity($0.embedding, prototype)) }
-            .max { $0.score < $1.score }
+    func score(for embedding: [Float]) -> Float {
+        var best = EmbeddingCodec.cosineSimilarity(embedding, prototype)
+        for reference in referenceEmbeddings {
+            best = max(best, EmbeddingCodec.cosineSimilarity(embedding, reference))
+        }
+        return best
+    }
+}
+
+extension Person {
+    /// Identité de matching depuis les données persistées (sans recalcul) —
+    /// nil tant que le prototype n'a pas été construit.
+    var identity: PersonIdentity? {
+        guard let prototypeData = prototypeEmbedding else { return nil }
+        return PersonIdentity(
+            prototype: EmbeddingCodec.decode(prototypeData),
+            referenceEmbeddings: references.compactMap { $0.embedding.map(EmbeddingCodec.decode) }
+        )
     }
 }
 
@@ -43,9 +60,12 @@ enum PersonPrototypeBuilder {
     @discardableResult
     static func updatePrototype(for person: Person) async -> [Float]? {
         // embedding nil = jamais analysée (ou sans visage) ; embedding présent
-        // mais géométrie absente = référence d'une version antérieure → migrer.
+        // mais géométrie absente/incomplète (bouche) = version antérieure → migrer.
         for reference in person.references
-        where reference.embedding == nil || reference.faceGeometryData == nil {
+        where reference.embedding == nil
+            || reference.faceGeometryData == nil
+            || reference.faceGeometry?.mouthCenter == nil
+            || reference.faceGeometry?.yawDegrees == nil {
             guard let imageData = reference.imageData else { continue }
             if let analysis = await analyzeReference(imageData: imageData) {
                 reference.embedding = EmbeddingCodec.encode(analysis.embedding)
@@ -61,6 +81,12 @@ enum PersonPrototypeBuilder {
         }
         person.prototypeEmbedding = EmbeddingCodec.encode(prototype)
         return prototype
+    }
+
+    /// Identité complète (prototype + références), en recalculant ce qui manque.
+    static func identity(for person: Person) async -> PersonIdentity? {
+        guard await updatePrototype(for: person) != nil else { return nil }
+        return person.identity
     }
 
     /// Détecte le plus grand visage de l'image, calcule son embedding
@@ -81,19 +107,9 @@ enum PersonPrototypeBuilder {
               )
         else { return nil }
 
-        let width = CGFloat(cgImage.width)
-        let height = CGFloat(cgImage.height)
-        let geometry = ReferenceFaceGeometry(
-            boundingBox: CGRect(
-                x: largest.boundingBox.minX / width,
-                y: largest.boundingBox.minY / height,
-                width: largest.boundingBox.width / width,
-                height: largest.boundingBox.height / height
-            ),
-            subjectLeftEye: CGPoint(x: largest.subjectLeftEye.x / width,
-                                    y: largest.subjectLeftEye.y / height),
-            subjectRightEye: CGPoint(x: largest.subjectRightEye.x / width,
-                                     y: largest.subjectRightEye.y / height)
+        let geometry = largest.normalizedGeometry(
+            imageWidth: CGFloat(cgImage.width),
+            imageHeight: CGFloat(cgImage.height)
         )
         return ReferenceAnalysis(embedding: embedding, geometry: geometry)
     }

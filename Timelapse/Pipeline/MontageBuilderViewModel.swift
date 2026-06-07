@@ -43,32 +43,50 @@ final class MontageBuilderViewModel {
         exportURL = nil
     }
 
-    /// Pipeline complet : prototype de la personne, scan des sources,
-    /// tri selon les réglages, rendu + encodage.
-    func run(person: Person, sources: [SourcePhoto], settings: MontageSettings) async {
+    /// Pipeline complet : prototype de la personne, matching des analyses
+    /// pré-calculées (analyse à l'import — seules les sources d'anciens
+    /// projets sont scannées ici), tri selon les réglages, rendu + encodage.
+    /// Retourne les sources complétées d'analyses fraîches (à persister).
+    @discardableResult
+    func run(person: Person, sources: [SourcePhoto], settings: MontageSettings) async -> [SourcePhoto] {
         reset()
         self.settings = settings
 
         phase = .preparingPrototype
-        guard let prototype = await PersonPrototypeBuilder.updatePrototype(for: person) else {
+        guard let identity = await PersonPrototypeBuilder.identity(for: person) else {
             phase = .failed("Aucun visage exploitable dans les photos de référence de \(person.name). Ajoutez des photos où son visage est bien visible.")
-            return
+            return sources
         }
 
-        phase = .scanning(done: 0, total: sources.count)
-        let scan = await FaceProcessingPipeline.shared.scan(
-            sources: sources,
-            prototype: prototype,
-            threshold: settings.matchThreshold
-        ) { [weak self] done, total in
-            self?.phase = .scanning(done: done, total: total)
+        // Analyse uniquement ce qui ne l'est pas déjà (projets antérieurs).
+        var completedSources = sources
+        let pending = sources.filter { $0.analysis == nil }
+        if !pending.isEmpty {
+            phase = .scanning(done: 0, total: pending.count)
+            // closure typée explicitement : la trailing closure combinée aux
+            // paramètres par défaut fait échouer l'inférence en Swift 6
+            let onProgress: @MainActor @Sendable (Int, Int) -> Void = { [weak self] done, total in
+                self?.phase = .scanning(done: done, total: total)
+            }
+            let analyses = await FaceProcessingPipeline.shared.analyzeSources(pending, progress: onProgress)
+            completedSources = completedSources.map { source in
+                var source = source
+                if source.analysis == nil { source.analysis = analyses[source.id] }
+                return source
+            }
         }
+
+        let scan = FaceProcessingPipeline.match(
+            sources: completedSources,
+            identity: identity,
+            threshold: settings.matchThreshold
+        )
         skipped = scan.skipped
         matched = Self.ordered(scan.matched, order: settings.order)
 
         guard !matched.isEmpty else {
             phase = .failed("\(person.name) n'a été reconnu·e sur aucune des photos sélectionnées. Essayez d'ajouter des photos de référence plus variées ou de baisser le seuil de reconnaissance.")
-            return
+            return completedSources
         }
 
         phase = .rendering(done: 0, total: matched.count)
@@ -85,10 +103,12 @@ final class MontageBuilderViewModel {
         } catch {
             phase = .failed(error.localizedDescription)
         }
+        return completedSources
     }
 
-    /// Tri du montage : tel quel (ordre de sélection) ou chronologique
-    /// (date de prise de vue, fallback ordre de sélection sans date).
+    /// Tri du montage : ordre de la liste, chronologique (date de prise de
+    /// vue, fallback ordre de liste) ou optimisé (poses de visage proches
+    /// entre frames consécutives — MontageOrderOptimizer).
     nonisolated static func ordered(_ photos: [MatchedPhoto], order: MontageSettings.Order) -> [MatchedPhoto] {
         switch order {
         case .selection:
@@ -100,6 +120,10 @@ final class MontageBuilderViewModel {
                 if lhs != rhs { return lhs < rhs }
                 return $0.source.selectionIndex < $1.source.selectionIndex
             }
+        case .optimized:
+            MontageOrderOptimizer.optimizedOrder(
+                photos.sorted { $0.source.selectionIndex < $1.source.selectionIndex }
+            )
         }
     }
 }

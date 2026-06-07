@@ -9,6 +9,7 @@
 import Foundation
 import AVFoundation
 import CoreImage
+import CoreImage.CIFilterBuiltins
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
@@ -72,7 +73,6 @@ actor MontageExporter {
 
             let width = CGFloat(cgImage.width)
             let height = CGFloat(cgImage.height)
-            let perc = settings.eyePercentage(frameIndex: index, totalFrames: frames.count)
             let aligned = FaceAlignment.alignedImage(
                 CIImage(cgImage: cgImage),
                 subjectLeftEye: CGPoint(x: matched.subjectLeftEye.x * width,
@@ -80,7 +80,7 @@ actor MontageExporter {
                 subjectRightEye: CGPoint(x: matched.subjectRightEye.x * width,
                                          y: matched.subjectRightEye.y * height),
                 outputSize: evenSide,
-                eyePercentage: perc
+                framing: settings.framing(frameIndex: index, totalFrames: frames.count)
             )
             return FrameRenderer.renderCGImage(aligned)
         }
@@ -101,6 +101,7 @@ actor MontageExporter {
         case .gif:
             try await exportGIF(
                 to: url, frameCount: frames.count, fps: settings.fps,
+                crossfade: settings.isCrossfadeEnabled,
                 renderFrame: renderFrame,
                 onFrame: { appendPreview($0) },
                 progress: progress
@@ -108,6 +109,7 @@ actor MontageExporter {
         case .mp4:
             try await exportMP4(
                 to: url, frameCount: frames.count, fps: settings.fps, side: evenSide,
+                crossfade: settings.isCrossfadeEnabled,
                 renderFrame: renderFrame,
                 onFrame: { appendPreview($0) },
                 progress: progress
@@ -117,18 +119,34 @@ actor MontageExporter {
         return Output(url: url, previewFrames: previewFrames)
     }
 
+    /// Mélange deux frames (CIDissolveTransition), t ∈ [0,1] : 0 = from, 1 = to.
+    private func dissolved(from: CIImage, to: CIImage, time: Double) -> CIImage {
+        let filter = CIFilter.dissolveTransition()
+        filter.inputImage = from
+        filter.targetImage = to
+        filter.time = Float(time)
+        return filter.outputImage?.cropped(to: to.extent) ?? to
+    }
+
     // MARK: - GIF (ImageIO)
+
+    /// Pas de fondu GIF (au-delà, le fichier gonfle pour un gain invisible).
+    private static let gifFadeSteps = 4
 
     private func exportGIF(
         to url: URL,
         frameCount: Int,
         fps: Double,
+        crossfade: Bool,
         renderFrame: (Int) async -> CGImage?,
         onFrame: (CGImage) -> Void,
         progress: @MainActor @Sendable (Int, Int) -> Void
     ) async throws {
+        let totalImages = crossfade
+            ? frameCount + max(0, frameCount - 1) * Self.gifFadeSteps
+            : frameCount
         guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL, UTType.gif.identifier as CFString, frameCount, nil
+            url as CFURL, UTType.gif.identifier as CFString, totalImages, nil
         ) else { throw MontageExportError.destinationCreationFailed }
 
         let fileProperties = [
@@ -136,14 +154,36 @@ actor MontageExporter {
         ] as CFDictionary
         CGImageDestinationSetProperties(destination, fileProperties)
 
-        let frameProperties = [
-            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / fps]
-        ] as CFDictionary
+        func add(_ image: CGImage, delay: Double) {
+            let properties = [
+                kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: max(0.02, delay)]
+            ] as CFDictionary
+            CGImageDestinationAddImage(destination, image, properties)
+        }
+
+        let photoDuration = 1.0 / fps
+        // délais du fondu : ~40 % du temps de la photo, réparti sur 4 pas
+        let fadeStepDelay = max(0.02, photoDuration * MontageSettings.crossfadeRatio / Double(Self.gifFadeSteps))
+        var previous: CIImage?
 
         for index in 0..<frameCount {
             await progress(index, frameCount)
             guard let cgImage = await renderFrame(index) else { continue }
-            CGImageDestinationAddImage(destination, cgImage, frameProperties)
+            let current = CIImage(cgImage: cgImage)
+
+            var holdDelay = photoDuration
+            if crossfade, let previous {
+                for step in 1...Self.gifFadeSteps {
+                    let t = Double(step) / Double(Self.gifFadeSteps + 1)
+                    let blended = dissolved(from: previous, to: current, time: t)
+                    if let blendedCG = FrameRenderer.renderCGImage(blended) {
+                        add(blendedCG, delay: fadeStepDelay)
+                    }
+                }
+                holdDelay = max(0.02, photoDuration - Double(Self.gifFadeSteps) * fadeStepDelay)
+            }
+            add(cgImage, delay: holdDelay)
+            previous = current
             onFrame(cgImage)
         }
         await progress(frameCount, frameCount)
@@ -160,6 +200,7 @@ actor MontageExporter {
         frameCount: Int,
         fps: Double,
         side: CGFloat,
+        crossfade: Bool,
         renderFrame: (Int) async -> CGImage?,
         onFrame: (CGImage) -> Void,
         progress: @MainActor @Sendable (Int, Int) -> Void
@@ -186,34 +227,64 @@ actor MontageExporter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        var written = 0
-        for index in 0..<frameCount {
-            await progress(index, frameCount)
-            guard let cgImage = await renderFrame(index) else { continue }
+        // Sans fondu : 1 pas vidéo par photo. Avec fondu : ~30 pas/s vidéo,
+        // dont ~40 % du temps de chaque photo en transition depuis la
+        // précédente (CIDissolveTransition).
+        let stepsPerPhoto = crossfade ? max(2, Int((30.0 / fps).rounded())) : 1
+        let fadeSteps = crossfade
+            ? min(stepsPerPhoto - 1, max(1, Int(Double(stepsPerPhoto) * MontageSettings.crossfadeRatio)))
+            : 0
+        let stepDuration = 1.0 / (fps * Double(stepsPerPhoto))
 
-            while !input.isReadyForMoreMediaData {
-                try await Task.sleep(for: .milliseconds(10))
-            }
+        // Synchrone : une fonction locale async capturant writer/input/adaptor
+        // (non-Sendable) déclencherait le contrôle de régions de Swift 6 à
+        // chaque suspension. L'attente isReadyForMoreMediaData se fait dans
+        // la boucle appelante, entre deux appels.
+        func appendStep(_ image: CIImage, stepIndex: Int) throws {
             guard let pool = adaptor.pixelBufferPool else {
                 throw MontageExportError.pixelBufferFailed
             }
             var buffer: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
             guard let buffer else { throw MontageExportError.pixelBufferFailed }
-
-            FrameRenderer.context.render(CIImage(cgImage: cgImage), to: buffer)
-            let time = CMTime(seconds: Double(written) / fps, preferredTimescale: 600)
+            FrameRenderer.context.render(image, to: buffer)
+            let time = CMTime(seconds: Double(stepIndex) * stepDuration, preferredTimescale: 600)
             guard adaptor.append(buffer, withPresentationTime: time) else {
                 throw MontageExportError.writerFailed(writer.error?.localizedDescription ?? "append")
             }
-            written += 1
+        }
+
+        var stepIndex = 0
+        var photosWritten = 0
+        var previous: CIImage?
+        for index in 0..<frameCount {
+            await progress(index, frameCount)
+            guard let cgImage = await renderFrame(index) else { continue }
+            let current = CIImage(cgImage: cgImage)
+
+            for step in 0..<stepsPerPhoto {
+                let image: CIImage
+                if step < fadeSteps, let previous {
+                    let t = Double(step + 1) / Double(fadeSteps + 1)
+                    image = dissolved(from: previous, to: current, time: t)
+                } else {
+                    image = current
+                }
+                while !input.isReadyForMoreMediaData {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try appendStep(image, stepIndex: stepIndex)
+                stepIndex += 1
+            }
+            previous = current
+            photosWritten += 1
             onFrame(cgImage)
         }
         await progress(frameCount, frameCount)
 
-        guard written > 0 else { throw MontageExportError.noFrames }
+        guard photosWritten > 0 else { throw MontageExportError.noFrames }
         input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(seconds: Double(written) / fps, preferredTimescale: 600))
+        writer.endSession(atSourceTime: CMTime(seconds: Double(stepIndex) * stepDuration, preferredTimescale: 600))
         await writer.finishWriting()
         if writer.status == .failed {
             throw MontageExportError.writerFailed(writer.error?.localizedDescription ?? "finalisation")

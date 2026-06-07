@@ -75,6 +75,73 @@ struct FaceAlignmentTests {
         #expect(abs(distance - (1 - 2 * perc) * size) < 0.5)
     }
 
+    /// Cadrage généralisé (photo de référence) : centre des yeux et distance
+    /// inter-yeux atterrissent à des cibles arbitraires, décentrées.
+    @Test func framingTargetsArbitraryCenter() {
+        let size: CGFloat = 1000
+        let framing = FrameFraming(eyeDistancePerc: 0.25, centerXPerc: 0.32, centerYPerc: 0.61)
+        let subjectLeft = CGPoint(x: 700, y: 420)
+        let subjectRight = CGPoint(x: 480, y: 380)
+
+        let m = FaceAlignment.transform(
+            subjectLeftEye: subjectLeft, subjectRightEye: subjectRight,
+            outputSize: size, framing: framing
+        )
+        let left = subjectLeft.applying(m)
+        let right = subjectRight.applying(m)
+        let center = CGPoint(x: (left.x + right.x) / 2, y: (left.y + right.y) / 2)
+
+        #expect(abs(center.x - 0.32 * size) < 0.5)
+        #expect(abs(center.y - 0.61 * size) < 0.5)
+        #expect(abs(hypot(left.x - right.x, left.y - right.y) - 0.25 * size) < 0.5)
+        #expect(abs(left.y - right.y) < 0.5)          // horizontal
+        #expect(left.x > right.x)                      // pas de miroir
+    }
+
+    /// Cadrage extrait d'une photo modèle : distance relative au petit côté
+    /// (corrige la normalisation par axes) et centre normalisé.
+    @Test func referenceFramingFromLandscapePhoto() throws {
+        // Image paysage r=2 (ex. 1000×500) : yeux distants de 100 px
+        // horizontaux → dx_norm = 0.1, distance/petit côté = 100/500 = 0.2
+        let geometry = ReferenceFaceGeometry(
+            boundingBox: CGRect(x: 0.4, y: 0.3, width: 0.2, height: 0.4),
+            subjectLeftEye: CGPoint(x: 0.55, y: 0.5),
+            subjectRightEye: CGPoint(x: 0.45, y: 0.5)
+        )
+        let face = AnalyzedFace(geometry: geometry, embedding: EmbeddingCodec.encode([1, 0]))
+        let source = SourcePhoto(
+            id: "modele", creationDate: nil, selectionIndex: 0,
+            analysis: SourceFaceAnalysis(faces: [face], aspectRatio: 2)
+        )
+        let identity = PersonIdentity(prototype: [1, 0], referenceEmbeddings: [])
+        let framing = try #require(ReferenceFraming(source: source, identity: identity))
+
+        #expect(framing.sourceID == "modele")
+        #expect(abs(framing.eyeDistance - 0.2) < 1e-6)
+        #expect(abs(framing.center.x - 0.5) < 1e-6)
+        #expect(abs(framing.center.y - 0.5) < 1e-6)
+    }
+
+    /// Les réglages priorisent le cadrage de référence sur le zoom progressif.
+    @Test func settingsFramingPrefersReference() {
+        var settings = MontageSettings()
+        settings.progressiveZoom = true
+        settings.referenceFraming = ReferenceFraming(
+            sourceID: "x",
+            center: CGPoint(x: 0.3, y: 0.6),
+            eyeDistance: 0.25
+        )
+        let framing = settings.framing(frameIndex: 0, totalFrames: 10)
+        #expect(framing.eyeDistancePerc == 0.25)
+        #expect(framing.centerXPerc == 0.3)
+        #expect(framing.centerYPerc == 0.6)
+
+        settings.referenceFraming = nil
+        let standard = settings.framing(frameIndex: 0, totalFrames: 10)
+        #expect(standard.centerXPerc == 0.5)
+        #expect(abs(standard.eyeDistancePerc - (1 - 2 * settings.zoomStart)) < 1e-9)
+    }
+
     /// Le centre inter-yeux atterrit à (S/2, perc·S) — invariant imutils.
     @Test func eyesCenterLandsAtAnchor() {
         let size: CGFloat = 600

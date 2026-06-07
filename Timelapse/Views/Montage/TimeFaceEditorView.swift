@@ -23,6 +23,8 @@ struct TimeFaceEditorView: View {
     @State private var isShowingPicker = false
     @State private var isShowingResult = false
     @State private var permissionDenied = false
+    /// Analyse des visages en cours après import : (fait, total). nil = aucune.
+    @State private var analysisProgress: (done: Int, total: Int)?
 
     var body: some View {
         Form {
@@ -51,27 +53,44 @@ struct TimeFaceEditorView: View {
             }
 
             Section("Photos sources") {
-                Button {
-                    Task {
-                        let status = await PhotoLibraryPermissions.ensureReadWrite()
-                        if status == .authorized || status == .limited {
-                            isShowingPicker = true
-                        } else {
-                            permissionDenied = true
+                if sources.isEmpty {
+                    Button {
+                        Task {
+                            let status = await PhotoLibraryPermissions.ensureReadWrite()
+                            if status == .authorized || status == .limited {
+                                isShowingPicker = true
+                            } else {
+                                permissionDenied = true
+                            }
                         }
+                    } label: {
+                        Label("Sélectionner des photos", systemImage: "photo.on.rectangle.angled")
                     }
-                } label: {
-                    Label(
-                        sources.isEmpty
-                            ? "Sélectionner des photos"
-                            : "^[\(sources.count) photo sélectionnée](inflect: true)",
-                        systemImage: "photo.on.rectangle.angled"
-                    )
                 }
-                if !sources.isEmpty {
-                    Text("Le visage de la personne sera recherché dans chaque photo ; celles où il n'est pas reconnu seront écartées.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+
+                if let progress = analysisProgress {
+                    HStack {
+                        ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
+                        Text("Analyse \(progress.done)/\(progress.total)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                } else if !sources.isEmpty {
+                    NavigationLink {
+                        SourcePhotoListView(
+                            sources: $sources,
+                            settings: $settings,
+                            identity: selectedPerson?.identity
+                        )
+                    } label: {
+                        Label {
+                            Text("^[\(sources.count) photo sélectionnée](inflect: true)")
+                        } icon: {
+                            Image(systemName: "list.bullet.rectangle")
+                        }
+                        .badge(unrecognizedCount > 0 ? "\(unrecognizedCount) écartée(s)" : nil)
+                    }
                 }
             }
 
@@ -92,7 +111,8 @@ struct TimeFaceEditorView: View {
                     guard let person = selectedPerson else { return }
                     isShowingResult = true
                     Task {
-                        await viewModel.run(person: person, sources: sources, settings: settings)
+                        // run analyse ce qui manque → on persiste le résultat
+                        sources = await viewModel.run(person: person, sources: sources, settings: settings)
                     }
                 } label: {
                     Label("Générer le montage", systemImage: "wand.and.stars")
@@ -107,10 +127,16 @@ struct TimeFaceEditorView: View {
         }
         .sheet(isPresented: $isShowingPicker) {
             SourcePhotoPickerView { picked in
-                if !picked.isEmpty {
-                    sources = picked
-                }
                 isShowingPicker = false
+                guard !picked.isEmpty else { return }
+                // Conserve les analyses des photos déjà connues
+                let known = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.analysis) })
+                sources = picked.map { source in
+                    var source = source
+                    source.analysis = known[source.id] ?? nil
+                    return source
+                }
+                Task { await analyzePendingSources() }
             }
             .ignoresSafeArea()
         }
@@ -123,9 +149,45 @@ struct TimeFaceEditorView: View {
             Text("Autorisez l'accès aux photos dans Réglages > Confidentialité pour créer un montage.")
         }
         .onAppear(perform: loadFromProject)
+        .task {
+            // Anciens projets : analyse les sources jamais analysées.
+            await analyzePendingSources()
+        }
         .onChange(of: selectedPerson) { persist() }
         .onChange(of: sources) { persist() }
         .onChange(of: settings) { persist() }
+    }
+
+    /// Nombre de photos analysées dont aucun visage ne dépasse le seuil
+    /// pour la personne courante (elles seront écartées du montage).
+    private var unrecognizedCount: Int {
+        guard let identity = selectedPerson?.identity else { return 0 }
+        return sources.count { source in
+            guard source.analysis != nil else { return false }
+            guard let best = source.bestMatch(identity: identity) else { return true }
+            return best.score < settings.matchThreshold
+        }
+    }
+
+    /// Détection + embeddings des photos pas encore analysées (à l'import,
+    /// pour que la génération n'ait plus qu'à aligner et encoder).
+    private func analyzePendingSources() async {
+        let pending = sources.filter { $0.analysis == nil }
+        guard !pending.isEmpty, analysisProgress == nil else { return }
+        analysisProgress = (0, pending.count)
+        defer { analysisProgress = nil }
+
+        // closure typée explicitement : la trailing closure combinée aux
+        // paramètres par défaut fait échouer l'inférence en Swift 6
+        let onProgress: @MainActor @Sendable (Int, Int) -> Void = { done, total in
+            analysisProgress = (done, total)
+        }
+        let analyses = await FaceProcessingPipeline.shared.analyzeSources(pending, progress: onProgress)
+        sources = sources.map { source in
+            var source = source
+            if source.analysis == nil { source.analysis = analyses[source.id] }
+            return source
+        }
     }
 
     /// Charge l'état du projet (une seule fois — recharger un TimeFace).

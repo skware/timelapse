@@ -23,10 +23,34 @@ nonisolated struct DetectedFace: Sendable {
     let subjectLeftEye: CGPoint
     /// Œil droit anatomique (à gauche à l'écran), pixels top-left.
     let subjectRightEye: CGPoint
+    /// Bouche (centre + étendue), pixels top-left — nil si indisponible.
+    var mouthCenter: CGPoint?
+    var mouthSize: CGSize?
+    /// Yaw Vision en degrés (0 = de face, positif = vers la gauche de l'image).
+    var yawDegrees: Double?
 
     var eyesCenter: CGPoint {
         CGPoint(x: (subjectLeftEye.x + subjectRightEye.x) / 2,
                 y: (subjectLeftEye.y + subjectRightEye.y) / 2)
+    }
+
+    /// Géométrie normalisée par les dimensions de l'image analysée.
+    func normalizedGeometry(imageWidth: CGFloat, imageHeight: CGFloat) -> ReferenceFaceGeometry {
+        ReferenceFaceGeometry(
+            boundingBox: CGRect(
+                x: boundingBox.minX / imageWidth,
+                y: boundingBox.minY / imageHeight,
+                width: boundingBox.width / imageWidth,
+                height: boundingBox.height / imageHeight
+            ),
+            subjectLeftEye: CGPoint(x: subjectLeftEye.x / imageWidth,
+                                    y: subjectLeftEye.y / imageHeight),
+            subjectRightEye: CGPoint(x: subjectRightEye.x / imageWidth,
+                                     y: subjectRightEye.y / imageHeight),
+            mouthCenter: mouthCenter.map { CGPoint(x: $0.x / imageWidth, y: $0.y / imageHeight) },
+            mouthSize: mouthSize.map { CGSize(width: $0.width / imageWidth, height: $0.height / imageHeight) },
+            yawDegrees: yawDegrees
+        )
     }
 }
 
@@ -103,10 +127,30 @@ nonisolated enum FaceDetectionService {
             // Étiquetage anatomique par position écran (cf. doc du type).
             let viewerLeft = eyeA.x <= eyeB.x ? eyeA : eyeB
             let viewerRight = eyeA.x <= eyeB.x ? eyeB : eyeA
+
+            // Bouche : centre + étendue des lèvres extérieures (si plausible)
+            var mouthCenter: CGPoint?
+            var mouthSize: CGSize?
+            if let points = landmarks.outerLips?.pointsInImage(imageSize: imageSize), !points.isEmpty {
+                let xs = points.map(\.x)
+                let ys = points.map { imageSize.height - $0.y }  // top-left
+                let center = CGPoint(x: xs.reduce(0, +) / CGFloat(points.count),
+                                     y: ys.reduce(0, +) / CGFloat(points.count))
+                let size = CGSize(width: (xs.max()! - xs.min()!), height: (ys.max()! - ys.min()!))
+                let expanded = box.insetBy(dx: -box.width * 0.15, dy: -box.height * 0.15)
+                if expanded.contains(center), size.width <= box.width {
+                    mouthCenter = center
+                    mouthSize = size
+                }
+            }
+
             return DetectedFace(
                 boundingBox: box,
                 subjectLeftEye: viewerRight,
-                subjectRightEye: viewerLeft
+                subjectRightEye: viewerLeft,
+                mouthCenter: mouthCenter,
+                mouthSize: mouthSize,
+                yawDegrees: observation.yaw.map { $0.doubleValue * 180 / .pi }
             )
         }
         return nil

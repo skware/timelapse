@@ -53,15 +53,64 @@ struct AspectFillMapperTests {
         #expect(frame == .zero)
     }
 
-    /// Round-trip Codable de la géométrie persistée.
+    /// Round-trip Codable de la géométrie persistée (avec bouche).
     @Test func referenceFaceGeometryRoundTrip() throws {
         let geometry = ReferenceFaceGeometry(
             boundingBox: CGRect(x: 0.3, y: 0.2, width: 0.4, height: 0.5),
             subjectLeftEye: CGPoint(x: 0.6, y: 0.35),
-            subjectRightEye: CGPoint(x: 0.4, y: 0.36)
+            subjectRightEye: CGPoint(x: 0.4, y: 0.36),
+            mouthCenter: CGPoint(x: 0.5, y: 0.55),
+            mouthSize: CGSize(width: 0.12, height: 0.05)
         )
         let data = try JSONEncoder().encode(geometry)
         let decoded = try JSONDecoder().decode(ReferenceFaceGeometry.self, from: data)
         #expect(decoded == geometry)
+
+        // Les anciennes données (sans bouche) restent décodables
+        let legacy = Data("""
+        {"boundingBox":[[0.3,0.2],[0.4,0.5]],"subjectLeftEye":[0.6,0.35],"subjectRightEye":[0.4,0.36]}
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(ReferenceFaceGeometry.self, from: legacy)
+        #expect(decodedLegacy.mouthCenter == nil)
+    }
+
+    /// Inclinaison : photo droite → 0°, yeux décalés verticalement → angle
+    /// attendu, corrigé du ratio d'image.
+    @Test func tiltDegreesComputation() {
+        let level = ReferenceFaceGeometry(
+            boundingBox: .zero,
+            subjectLeftEye: CGPoint(x: 0.6, y: 0.4),
+            subjectRightEye: CGPoint(x: 0.4, y: 0.4)
+        )
+        #expect(abs(level.tiltDegrees(imageAspectRatio: 1.5)) < 1e-9)
+
+        // Image carrée : dx = 0.2, dy = 0.2 → 45°
+        let tilted = ReferenceFaceGeometry(
+            boundingBox: .zero,
+            subjectLeftEye: CGPoint(x: 0.6, y: 0.6),
+            subjectRightEye: CGPoint(x: 0.4, y: 0.4)
+        )
+        #expect(abs(tilted.tiltDegrees(imageAspectRatio: 1) - 45) < 1e-9)
+
+        // Image 2:1 : dx réel = 0.2×2 = 0.4, dy = 0.2 → atan(0.5) ≈ 26.57°
+        #expect(abs(tilted.tiltDegrees(imageAspectRatio: 2) - 26.565) < 0.01)
+    }
+
+    /// Orientation gauche/droite dérivée du yaw.
+    @Test func faceOrientationFromYaw() {
+        func geometry(yaw: Double?) -> ReferenceFaceGeometry {
+            ReferenceFaceGeometry(
+                boundingBox: .zero,
+                subjectLeftEye: .zero, subjectRightEye: .zero,
+                yawDegrees: yaw
+            )
+        }
+        #expect(geometry(yaw: nil).orientation == nil)        // anciennes analyses
+        #expect(geometry(yaw: 0).orientation == .frontal)
+        #expect(geometry(yaw: -8).orientation == .frontal)
+        #expect(geometry(yaw: 25).orientation == .threeQuarterLeft)
+        #expect(geometry(yaw: -30).orientation == .threeQuarterRight)
+        #expect(geometry(yaw: 70).orientation == .profileLeft)
+        #expect(geometry(yaw: -85).orientation == .profileRight)
     }
 }

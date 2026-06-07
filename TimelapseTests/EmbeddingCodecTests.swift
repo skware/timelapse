@@ -39,4 +39,30 @@ struct EmbeddingCodecTests {
         #expect(abs(proto![1] - expected) < 1e-6)
         #expect(EmbeddingCodec.prototype(of: []) == nil)
     }
+
+    /// Identité bimodale (ex. photos enfant ET adulte) : le score multi-
+    /// références reconnaît chaque « époque » là où le prototype moyen seul
+    /// serait médiocre partout.
+    @Test func identityScoreTakesBestOfPrototypeAndReferences() {
+        // Deux références orthogonales (visage très différent selon l'époque)
+        let childhood: [Float] = [1, 0]
+        let adulthood: [Float] = [0, 1]
+        let identity = PersonIdentity(
+            prototype: EmbeddingCodec.prototype(of: [childhood, adulthood])!,
+            referenceEmbeddings: [childhood, adulthood]
+        )
+
+        // Candidat identique à l'époque "adulte" : prototype seul ≈ 0.707,
+        // le max par référence doit donner 1.0
+        let candidate: [Float] = [0, 1]
+        #expect(abs(identity.score(for: candidate) - 1.0) < 1e-6)
+
+        // Un imposteur éloigné des deux époques reste bas
+        let impostor = EmbeddingCodec.l2Normalized([-1, -1])
+        #expect(identity.score(for: impostor) < 0)
+
+        // Sans références (prototype seul), on retombe sur le cosinus simple
+        let prototypeOnly = PersonIdentity(prototype: childhood, referenceEmbeddings: [])
+        #expect(abs(prototypeOnly.score(for: [1, 0]) - 1.0) < 1e-6)
+    }
 }

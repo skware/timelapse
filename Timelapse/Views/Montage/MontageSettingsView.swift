@@ -19,26 +19,43 @@ struct MontageSettingsSection: View {
 
             Picker("Ordre", selection: $settings.order) {
                 Text("Chronologique").tag(MontageSettings.Order.chronological)
-                Text("Ordre de sélection").tag(MontageSettings.Order.selection)
+                Text("Ordre de la liste").tag(MontageSettings.Order.selection)
+                Text("Optimisé (fluide)").tag(MontageSettings.Order.optimized)
             }
 
             VStack(alignment: .leading) {
                 Text("Vitesse : \(settings.fps, format: .number.precision(.fractionLength(0))) images/s")
                 Slider(value: $settings.fps, in: 1...12, step: 1)
             }
+
+            Toggle("Fondu enchaîné", isOn: Binding(
+                get: { settings.isCrossfadeEnabled },
+                set: { settings.crossfade = $0 }
+            ))
         }
 
         Section {
-            Toggle("Zoom progressif", isOn: $settings.progressiveZoom)
-            if !settings.progressiveZoom {
-                VStack(alignment: .leading) {
-                    Text("Cadrage")
-                    Slider(value: $settings.eyePercentage, in: 0.30...0.49, step: 0.01) {
+            if settings.referenceFraming != nil {
+                HStack {
+                    Label("Cadrage : photo de référence", systemImage: "viewfinder")
+                    Spacer()
+                    Button("Réinitialiser") {
+                        settings.referenceFraming = nil
+                    }
+                    .font(.footnote)
+                }
+            } else {
+                Toggle("Zoom progressif", isOn: $settings.progressiveZoom)
+                if !settings.progressiveZoom {
+                    VStack(alignment: .leading) {
                         Text("Cadrage")
-                    } minimumValueLabel: {
-                        Image(systemName: "plus.magnifyingglass")
-                    } maximumValueLabel: {
-                        Image(systemName: "minus.magnifyingglass")
+                        Slider(value: $settings.eyePercentage, in: 0.30...0.49, step: 0.01) {
+                            Text("Cadrage")
+                        } minimumValueLabel: {
+                            Image(systemName: "plus.magnifyingglass")
+                        } maximumValueLabel: {
+                            Image(systemName: "minus.magnifyingglass")
+                        }
                     }
                 }
             }
@@ -66,13 +83,18 @@ struct MontageSettingsSection: View {
 
     private var footerText: String {
         var parts: [String] = []
-        if settings.progressiveZoom {
+        if settings.referenceFraming != nil {
+            parts.append("Toutes les photos adoptent le cadrage de la photo choisie dans la liste (position et taille du visage).")
+        } else if settings.progressiveZoom {
             parts.append("L'image entière reste visible et le cadrage s'élargit progressivement au fil du montage, comme dans l'effet d'origine.")
         } else {
             parts.append("Cadrage constant : la loupe règle la taille du visage dans la frame.")
         }
         if settings.format == .gif {
             parts.append("Le GIF est limité à \(Int(MontageExporter.gifMaxSide)) px de côté pour garder un fichier raisonnable.")
+            if settings.isCrossfadeEnabled {
+                parts.append("Le fondu ajoute des images intermédiaires et alourdit le GIF.")
+            }
         }
         return parts.joined(separator: " ")
     }

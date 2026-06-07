@@ -32,16 +32,33 @@ nonisolated enum FaceAlignment {
         )
     }
 
-    /// Matrice (repère top-left, y vers le bas) équivalente à
-    /// cv2.getRotationMatrix2D(eyesCenter, angle, scale) + le décalage imutils.
-    /// Après application : œil droit du sujet → (percX·S, percY·S),
-    /// œil gauche du sujet → ((1−percX)·S, percY·S), ligne des yeux horizontale.
+    /// Variante historique : yeux centrés horizontalement,
+    /// percX/percY au sens desired_left_eye_percs du pipeline Python.
     static func transform(
         subjectLeftEye: CGPoint,
         subjectRightEye: CGPoint,
         outputSize: CGFloat,
         eyePercX: CGFloat,
         eyePercY: CGFloat
+    ) -> CGAffineTransform {
+        transform(
+            subjectLeftEye: subjectLeftEye, subjectRightEye: subjectRightEye,
+            outputSize: outputSize,
+            framing: FrameFraming(eyeDistancePerc: 1 - 2 * eyePercX, centerXPerc: 0.5, centerYPerc: eyePercY)
+        )
+    }
+
+    /// Matrice (repère top-left, y vers le bas) équivalente à
+    /// cv2.getRotationMatrix2D(eyesCenter, angle, scale) + le décalage imutils,
+    /// généralisée à un centre des yeux cible arbitraire (cadrage par photo
+    /// de référence). Après application : centre des yeux → (centerX·S,
+    /// centerY·S), distance inter-yeux = eyeDistancePerc·S, ligne horizontale
+    /// (œil gauche anatomique à droite).
+    static func transform(
+        subjectLeftEye: CGPoint,
+        subjectRightEye: CGPoint,
+        outputSize: CGFloat,
+        framing: FrameFraming
     ) -> CGAffineTransform {
         let dX = subjectRightEye.x - subjectLeftEye.x
         let dY = subjectRightEye.y - subjectLeftEye.y
@@ -54,19 +71,18 @@ nonisolated enum FaceAlignment {
             y: (subjectLeftEye.y + subjectRightEye.y) / 2
         )
 
-        // desired_dist = (desired_right_eye_x_perc - desired_left_eye_perc) * size
-        let desiredDistance = (1 - 2 * eyePercX) * outputSize
+        let desiredDistance = framing.eyeDistancePerc * outputSize
         let scale = desiredDistance / eyeDistance
 
         let alpha = scale * cos(angle)
         let beta = scale * sin(angle)
 
         // cv2.getRotationMatrix2D : tx0/ty0 ramènent eyesCenter sur lui-même,
-        // puis imutils translate eyesCenter vers (S/2, percY·S).
+        // puis translation du centre des yeux vers la cible.
         var tx = (1 - alpha) * eyesCenter.x - beta * eyesCenter.y
         var ty = beta * eyesCenter.x + (1 - alpha) * eyesCenter.y
-        tx += outputSize * 0.5 - eyesCenter.x
-        ty += outputSize * eyePercY - eyesCenter.y
+        tx += outputSize * framing.centerXPerc - eyesCenter.x
+        ty += outputSize * framing.centerYPerc - eyesCenter.y
 
         // cv2 (y-down) : row0 = [α, β], row1 = [−β, α]
         // CGAffineTransform : x' = a·x + c·y + tx ; y' = b·x + d·y + ty
@@ -85,12 +101,27 @@ nonisolated enum FaceAlignment {
         eyePercX: CGFloat,
         eyePercY: CGFloat
     ) -> CIImage {
+        alignedImage(
+            image,
+            subjectLeftEye: subjectLeftEye, subjectRightEye: subjectRightEye,
+            outputSize: outputSize,
+            framing: FrameFraming(eyeDistancePerc: 1 - 2 * eyePercX, centerXPerc: 0.5, centerYPerc: eyePercY)
+        )
+    }
+
+    /// Variante générale : cibles de cadrage arbitraires (FrameFraming).
+    static func alignedImage(
+        _ image: CIImage,
+        subjectLeftEye: CGPoint,
+        subjectRightEye: CGPoint,
+        outputSize: CGFloat,
+        framing: FrameFraming
+    ) -> CIImage {
         let matrix = transform(
             subjectLeftEye: subjectLeftEye,
             subjectRightEye: subjectRightEye,
             outputSize: outputSize,
-            eyePercX: eyePercX,
-            eyePercY: eyePercY
+            framing: framing
         )
         let flipIn = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: image.extent.height)
         let flipOut = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: outputSize)

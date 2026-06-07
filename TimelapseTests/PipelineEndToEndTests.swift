@@ -16,6 +16,7 @@ import Testing
 import Foundation
 import CoreGraphics
 import CoreImage
+import AVFoundation
 @testable import Timelapse
 
 private final class E2EToken {}
@@ -66,6 +67,7 @@ struct PipelineEndToEndTests {
             ))
         }
         let prototype = try #require(EmbeddingCodec.prototype(of: references))
+        let identity = PersonIdentity(prototype: prototype, referenceEmbeddings: references)
 
         // Sources avec dates synthétiques décroissantes (teste le tri chronologique)
         let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
@@ -77,24 +79,36 @@ struct PipelineEndToEndTests {
             )
         }
 
-        var images: [String: CGImage] = [:]
+        var loadedImages: [String: CGImage] = [:]
         for name in Self.sourceNames {
-            images[name] = try fixtureCGImage(name)
+            loadedImages[name] = try fixtureCGImage(name)
         }
+        let images = loadedImages  // capture immuable (Swift 6 : pas de var capturée en concurrence)
         let provider: SourceImageProvider = { identifier in images[identifier] }
         let detector: FaceDetector = { identifier, _ in
             groundTruth[identifier].map { [$0] } ?? []
         }
 
-        // Scan
+        // Analyse (faite à l'import dans l'app) puis matching pur
         let settings = MontageSettings()
-        let scan = await FaceProcessingPipeline.shared.scan(
-            sources: sources,
-            prototype: prototype,
-            threshold: settings.matchThreshold,
+        let analyses = await FaceProcessingPipeline.shared.analyzeSources(
+            sources,
             imageProvider: provider,
             faceDetector: detector
-        ) { _, _ in }
+        )
+        let analyzedSources = sources.map { source in
+            var source = source
+            source.analysis = analyses[source.id]
+            return source
+        }
+        // Chaque photo a exactement 1 visage analysé
+        #expect(analyzedSources.allSatisfy { $0.analysis?.faces.count == 1 })
+
+        let scan = FaceProcessingPipeline.match(
+            sources: analyzedSources,
+            identity: identity,
+            threshold: settings.matchThreshold
+        )
 
         let report = "matched: \(scan.matched.map { "\($0.id)=\($0.score)" })\n"
             + "skipped: \(scan.skipped.map { "\($0.id): \($0.reason.label)" })"
@@ -141,10 +155,26 @@ struct PipelineEndToEndTests {
         )
         #expect(gifSize > 5_000, "GIF trop petit (\(gifSize) octets)")
 
+        // Export MP4 avec fondu enchaîné : même durée, frames intermédiaires
+        var fadeSettings = mp4Settings
+        fadeSettings.crossfade = true
+        let faded = try await MontageExporter.shared.export(
+            frames: ordered, settings: fadeSettings, imageProvider: provider
+        ) { _, _ in }
+        let asset = AVURLAsset(url: faded.url)
+        let duration = try await asset.load(.duration).seconds
+        let expected = Double(ordered.count) / fadeSettings.fps
+        #expect(abs(duration - expected) < 0.05, "durée \(duration) ≠ \(expected)")
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let videoFPS = try await Double(track.load(.nominalFrameRate))
+        #expect(videoFPS > fadeSettings.fps * 2, "fps vidéo \(videoFPS) — frames de fondu absentes")
+
         // Copies pour inspection visuelle manuelle
         try? FileManager.default.removeItem(atPath: "/tmp/timelapse_e2e.mp4")
         try? FileManager.default.removeItem(atPath: "/tmp/timelapse_e2e.gif")
+        try? FileManager.default.removeItem(atPath: "/tmp/timelapse_e2e_fade.mp4")
         try? FileManager.default.copyItem(atPath: mp4.url.path, toPath: "/tmp/timelapse_e2e.mp4")
         try? FileManager.default.copyItem(atPath: gif.url.path, toPath: "/tmp/timelapse_e2e.gif")
+        try? FileManager.default.copyItem(atPath: faded.url.path, toPath: "/tmp/timelapse_e2e_fade.mp4")
     }
 }

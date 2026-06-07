@@ -12,6 +12,8 @@ import PhotosUI
 import Photos
 
 struct SourcePhotoPickerView: UIViewControllerRepresentable {
+    /// Photos déjà sélectionnées, pré-cochées dans le picker.
+    var preselectedIdentifiers: [String] = []
     var onPicked: ([SourcePhoto]) -> Void
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
@@ -19,6 +21,7 @@ struct SourcePhotoPickerView: UIViewControllerRepresentable {
         configuration.filter = .images
         configuration.selectionLimit = 0       // illimité
         configuration.selection = .ordered     // conserve l'ordre de sélection
+        configuration.preselectedAssetIdentifiers = preselectedIdentifiers
         let picker = PHPickerViewController(configuration: configuration)
         picker.delegate = context.coordinator
         return picker

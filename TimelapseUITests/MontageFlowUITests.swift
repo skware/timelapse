@@ -43,6 +43,10 @@ final class MontageFlowUITests: XCTestCase {
         let needsReferences = app.staticTexts["Aucune photo de référence"].waitForExistence(timeout: 2)
         if needsReferences {
             app.navigationBars.buttons["Ajouter"].tap()
+            // menu « + » : photothèque ou appareil photo
+            let libraryOption = app.buttons["Choisir dans la photothèque"]
+            XCTAssertTrue(libraryOption.waitForExistence(timeout: 3), "option photothèque absente du menu")
+            libraryOption.tap()
             // visages personne A = 3e/4e/5e en partant de la fin
             // (les 2 dernières photos ajoutées sont la personne B)
             try selectPhotosInPicker(app, endOffsets: [3, 4, 5], label: "refs")
@@ -80,19 +84,49 @@ final class MontageFlowUITests: XCTestCase {
         }
         snap(app, "07-person-chosen")
 
-        // Sélectionner les photos sources
+        // Sélectionner les photos sources :
+        // - projet neuf → bouton « Sélectionner des photos » dans l'éditeur
+        // - projet existant → liste des photos puis bouton « + »
         let selectButton = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS 'Sélectionner des photos' OR label CONTAINS 'photo sélectionnée'")
+            NSPredicate(format: "label CONTAINS 'Sélectionner des photos'")
         ).firstMatch
-        XCTAssertTrue(selectButton.waitForExistence(timeout: 3), "bouton de sélection sources absent")
-        tapCenter(selectButton)
-
-        // Dialogue de permission éventuel (springboard, libellés EN/FR)
-        allowPhotosPermissionIfAsked()
-
-        // les 7 dernières = 5×personne A + 2×personne B (B sera écartée)
-        try selectPhotosInPicker(app, endOffsets: Array(1...7), label: "sources")
+        if selectButton.waitForExistence(timeout: 3) {
+            tapCenter(selectButton)
+            allowPhotosPermissionIfAsked()
+            // les 7 dernières = 5×personne A + 2×personne B (B sera écartée)
+            try selectPhotosInPicker(app, endOffsets: Array(1...7), label: "sources")
+        } else {
+            let existingLink = app.buttons.matching(
+                NSPredicate(format: "label CONTAINS 'photo sélectionnée'")
+            ).firstMatch
+            XCTAssertTrue(existingLink.waitForExistence(timeout: 5), "ni sélection ni liste de photos")
+            tapCenter(existingLink)
+            let addButton = app.buttons["Ajouter des photos"]
+            XCTAssertTrue(addButton.waitForExistence(timeout: 5), "bouton + absent de la liste")
+            tapCenter(addButton)
+            // photos déjà présélectionnées → valider sans re-taper (toggle)
+            try confirmPicker(app, label: "sources-plus")
+            app.navigationBars.buttons.firstMatch.tap()  // retour éditeur
+        }
         snap(app, "08-sources-picked")
+
+        // L'analyse à l'import doit aboutir au lien vers la liste des photos
+        let listLink = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS 'photo sélectionnée'")
+        ).firstMatch
+        XCTAssertTrue(listLink.waitForExistence(timeout: 60), "analyse des sources non terminée")
+        tapCenter(listLink)
+        sleep(3)  // chargement des vignettes
+        snap(app, "08b-source-list")
+
+        // Mode « Liste » (ordre manuel). Le drag de réordonnancement
+        // (appui long + glisser) a été validé manuellement et son mapping
+        // est testé unitairement — le geste est trop fragile à automatiser
+        // (XCUITest perd ses snapshots pendant les re-renders async).
+        app.buttons["Liste"].tap()
+        sleep(2)
+        snap(app, "08c-liste-mode")
+        app.navigationBars.buttons.firstMatch.tap()  // back
 
         // --- Générer (en bas du Form : scroller jusqu'à le voir)
         let generate = app.buttons.matching(
@@ -128,13 +162,16 @@ final class MontageFlowUITests: XCTestCase {
         sleep(2)  // laisse la grille se peupler
         grid.swipeUp()
         grid.swipeUp()
-        sleep(1)
+        sleep(3)  // vignettes du picker en cours de chargement → hiérarchie instable
         snap(app, "picker-\(label)")
 
         // isHittable est peu fiable sur la vue distante du picker →
-        // filtre par cadre visible dans la fenêtre (cellules carrées de grille)
+        // filtre par cadre visible dans la fenêtre (cellules carrées de grille).
+        // exists d'abord : la grille se re-rend pendant l'énumération et les
+        // snapshots d'éléments disparus lèvent une erreur sinon.
         let appFrame = app.frame
         let visible = app.scrollViews.images.allElementsBoundByIndex.filter { element in
+            guard element.exists else { return false }
             let frame = element.frame
             return frame.height > 40 && appFrame.insetBy(dx: 0, dy: 40).contains(frame)
         }
@@ -152,6 +189,23 @@ final class MontageFlowUITests: XCTestCase {
         snap(app, "picker-\(label)-selected")
 
         // Bouton de validation (EN/FR)
+        for title in ["Add", "Ajouter", "Done", "OK", "Terminé"] {
+            let button = app.buttons[title]
+            if button.exists && button.isHittable {
+                button.tap()
+                return
+            }
+        }
+        XCTFail("bouton de validation du picker introuvable (\(label))")
+    }
+
+    /// Valide le picker tel quel (sélection préexistante), sans toucher à la grille.
+    @MainActor
+    private func confirmPicker(_ app: XCUIApplication, label: String) throws {
+        let grid = app.scrollViews.firstMatch
+        XCTAssertTrue(grid.waitForExistence(timeout: 10), "picker photos non affiché (\(label))")
+        sleep(1)
+        snap(app, "picker-\(label)")
         for title in ["Add", "Ajouter", "Done", "OK", "Terminé"] {
             let button = app.buttons[title]
             if button.exists && button.isHittable {

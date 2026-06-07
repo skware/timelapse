@@ -46,71 +46,80 @@ actor FaceProcessingPipeline {
         var skipped: [SkippedPhoto] = []
     }
 
-    /// Scanne les photos sources et retourne celles où la personne est reconnue.
-    func scan(
-        sources: [SourcePhoto],
-        prototype: [Float],
-        threshold: Float,
+    /// Analyse les photos sources (détection + embeddings de TOUS les visages,
+    /// géométries normalisées) — fait une seule fois, à l'import. Le matching
+    /// se fait ensuite via `match` sans recharger ni re-détecter.
+    func analyzeSources(
+        _ sources: [SourcePhoto],
         imageProvider: SourceImageProvider? = nil,
         faceDetector: FaceDetector? = nil,
-        progress: @MainActor @Sendable @escaping (Int, Int) -> Void
-    ) async -> ScanResult {
+        progress: @MainActor @Sendable @escaping (Int, Int) -> Void = { _, _ in }
+    ) async -> [String: SourceFaceAnalysis] {
         let provider = imageProvider ?? PhotoKitImageProvider.make(
             identifiers: sources.map(\.id), maxPixelSize: Self.maxPixelSize
         )
         let detector: FaceDetector = faceDetector ?? { _, image in
             try FaceDetectionService.detectFaces(in: image)
         }
-        var result = ScanResult()
 
+        var analyses: [String: SourceFaceAnalysis] = [:]
         for (index, source) in sources.enumerated() {
             await progress(index, sources.count)
 
-            guard let cgImage = await provider(source.id) else {
+            // analyse absente du dictionnaire = chargement impossible
+            guard let cgImage = await provider(source.id) else { continue }
+
+            let detected = (try? detector(source.id, cgImage)) ?? []
+            let ciImage = CIImage(cgImage: cgImage)
+            let width = CGFloat(cgImage.width)
+            let height = CGFloat(cgImage.height)
+
+            var faces: [AnalyzedFace] = []
+            for face in detected {
+                guard let embedding = try? await FaceEmbeddingService.shared.embedding(for: face, in: ciImage) else {
+                    continue
+                }
+                let geometry = face.normalizedGeometry(imageWidth: width, imageHeight: height)
+                faces.append(AnalyzedFace(geometry: geometry, embedding: EmbeddingCodec.encode(embedding)))
+            }
+            analyses[source.id] = SourceFaceAnalysis(faces: faces, aspectRatio: width / height)
+        }
+        await progress(sources.count, sources.count)
+        return analyses
+    }
+
+    /// Matching pur (aucun chargement ni inférence) : confronte les analyses
+    /// à l'identité de la personne et trie les photos en gardées/écartées.
+    nonisolated static func match(
+        sources: [SourcePhoto],
+        identity: PersonIdentity,
+        threshold: Float
+    ) -> ScanResult {
+        var result = ScanResult()
+        for source in sources {
+            guard let analysis = source.analysis else {
                 result.skipped.append(SkippedPhoto(id: source.id, reason: .loadFailed))
                 continue
             }
-
-            let faces = (try? detector(source.id, cgImage)) ?? []
-            guard !faces.isEmpty else {
+            guard !analysis.faces.isEmpty else {
                 result.skipped.append(SkippedPhoto(id: source.id, reason: .noFaceDetected))
                 continue
             }
-
-            let ciImage = CIImage(cgImage: cgImage)
-            var candidates: [(face: DetectedFace, embedding: [Float])] = []
-            for face in faces {
-                if let embedding = try? await FaceEmbeddingService.shared.embedding(for: face, in: ciImage) {
-                    candidates.append((face, embedding))
-                }
-            }
-
-            guard let best = FaceRecognitionService.bestMatch(candidates: candidates, prototype: prototype) else {
+            guard let best = source.bestMatch(identity: identity) else {
                 result.skipped.append(SkippedPhoto(id: source.id, reason: .noFaceDetected))
                 continue
             }
-
             if best.score >= threshold {
-                let width = CGFloat(cgImage.width)
-                let height = CGFloat(cgImage.height)
                 result.matched.append(MatchedPhoto(
                     source: source,
-                    subjectLeftEye: CGPoint(
-                        x: best.face.subjectLeftEye.x / width,
-                        y: best.face.subjectLeftEye.y / height
-                    ),
-                    subjectRightEye: CGPoint(
-                        x: best.face.subjectRightEye.x / width,
-                        y: best.face.subjectRightEye.y / height
-                    ),
+                    subjectLeftEye: best.face.geometry.subjectLeftEye,
+                    subjectRightEye: best.face.geometry.subjectRightEye,
                     score: best.score
                 ))
             } else {
                 result.skipped.append(SkippedPhoto(id: source.id, reason: .noMatch(bestScore: best.score)))
             }
         }
-
-        await progress(sources.count, sources.count)
         return result
     }
 }

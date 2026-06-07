@@ -79,10 +79,14 @@ struct MontageProgressView: View {
     private var resultView: some View {
         ScrollView {
             VStack(spacing: 20) {
-                AnimatedFramesView(frames: viewModel.previewFrames, fps: viewModel.settings.fps)
-                    .aspectRatio(1, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .padding(.horizontal)
+                AnimatedFramesView(
+                    frames: viewModel.previewFrames,
+                    fps: viewModel.settings.fps,
+                    crossfade: viewModel.settings.isCrossfadeEnabled
+                )
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal)
 
                 Text("^[\(viewModel.matched.count) photo](inflect: true) dans le montage")
                     .font(.headline)
@@ -159,10 +163,12 @@ struct MontageProgressView: View {
     }
 }
 
-/// Lecture en boucle des frames de preview à la vitesse du montage.
+/// Lecture en boucle des frames de preview à la vitesse du montage,
+/// avec fondu d'opacité si le montage utilise le fondu enchaîné.
 struct AnimatedFramesView: View {
     let frames: [UIImage]
     let fps: Double
+    var crossfade: Bool = false
 
     var body: some View {
         if frames.isEmpty {
@@ -172,9 +178,24 @@ struct AnimatedFramesView: View {
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / fps)) { context in
                 let index = Int(context.date.timeIntervalSinceReferenceDate * fps) % frames.count
-                Image(uiImage: frames[index])
-                    .resizable()
-                    .scaledToFit()
+                ZStack {
+                    if crossfade {
+                        // image précédente en dessous : le fondu d'opacité
+                        // de la nouvelle s'effectue par-dessus
+                        Image(uiImage: frames[(index + frames.count - 1) % frames.count])
+                            .resizable()
+                            .scaledToFit()
+                    }
+                    Image(uiImage: frames[index])
+                        .resizable()
+                        .scaledToFit()
+                        .id(index)
+                        .transition(.opacity)
+                }
+                .animation(
+                    crossfade ? .linear(duration: MontageSettings.crossfadeRatio / fps) : nil,
+                    value: index
+                )
             }
         }
     }

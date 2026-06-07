@@ -14,6 +14,7 @@ import CoreImage
 import CoreVideo
 
 nonisolated enum FaceEmbeddingError: Error {
+    case modelNotFound
     case pixelBufferCreationFailed
     case unexpectedOutput
 }
@@ -27,11 +28,17 @@ actor FaceEmbeddingService {
     static let eyePercX: CGFloat = 0.34
     static let eyePercY: CGFloat = 0.46
 
-    private var model: EdgeFace?
+    private var model: MLModel?
 
     /// Chargé une fois (coûteux) ; première inférence plus lente (warm-up ANE).
-    private func loadedModel() throws -> EdgeFace {
+    /// MLModel directement plutôt que la classe générée `EdgeFace` : le code
+    /// généré hérite de l'isolation MainActor par défaut du module, alors que
+    /// l'API du framework CoreML est nonisolated — utilisable depuis cet actor.
+    private func loadedModel() throws -> MLModel {
         if let model { return model }
+        guard let url = Bundle.main.url(forResource: "EdgeFace", withExtension: "mlmodelc") else {
+            throw FaceEmbeddingError.modelNotFound
+        }
         let configuration = MLModelConfiguration()
         #if targetEnvironment(simulator)
         // Le GPU virtuel du simulateur produit des sorties nulles → CPU.
@@ -39,7 +46,7 @@ actor FaceEmbeddingService {
         #else
         configuration.computeUnits = .all
         #endif
-        let loaded = try EdgeFace(configuration: configuration)
+        let loaded = try MLModel(contentsOf: url, configuration: configuration)
         model = loaded
         return loaded
     }
@@ -89,9 +96,14 @@ actor FaceEmbeddingService {
         guard let buffer = Self.makePixelBuffer(from: aligned, side: Int(Self.inputSize)) else {
             throw FaceEmbeddingError.pixelBufferCreationFailed
         }
-        let output = try loadedModel().prediction(face: buffer)
-        let array = output.embedding
-        guard array.count > 0 else { throw FaceEmbeddingError.unexpectedOutput }
+        let input = try MLDictionaryFeatureProvider(
+            dictionary: ["face": MLFeatureValue(pixelBuffer: buffer)]
+        )
+        let output = try loadedModel().prediction(from: input)
+        guard let array = output.featureValue(for: "embedding")?.multiArrayValue,
+              array.count > 0 else {
+            throw FaceEmbeddingError.unexpectedOutput
+        }
 
         var values = [Float](repeating: 0, count: array.count)
         for index in 0..<array.count {

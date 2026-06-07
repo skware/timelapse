@@ -11,11 +11,11 @@ import SwiftData
 struct ContentView: View {
     var body: some View {
         TabView {
-            Tab("Personnes", systemImage: "person.2") {
-                PeopleListView()
-            }
             Tab("TimeFaces", systemImage: "film.stack") {
                 MontageFlowView()
+            }
+            Tab("Personnes", systemImage: "person.2") {
+                PeopleListView()
             }
         }
         .preferredColorScheme(.dark)  // thème sombre

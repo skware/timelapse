@@ -118,4 +118,24 @@ nonisolated enum ImageProcessing {
             kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary)
     }
+
+    /// Date de prise de vue depuis l'EXIF (DateTimeOriginal, repli TIFF).
+    /// nil si la photo n'a pas de métadonnées de date.
+    static func captureDate(from data: Data) -> Date? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        else { return nil }
+
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        guard let dateString = exif?[kCGImagePropertyExifDateTimeOriginal] as? String
+            ?? exif?[kCGImagePropertyExifDateTimeDigitized] as? String
+            ?? tiff?[kCGImagePropertyTIFFDateTime] as? String
+        else { return nil }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"  // format EXIF standard
+        return formatter.date(from: dateString)
+    }
 }
