@@ -79,7 +79,8 @@ final class MontageBuilderViewModel {
         let scan = FaceProcessingPipeline.match(
             sources: completedSources,
             identity: identity,
-            threshold: settings.matchThreshold
+            threshold: settings.matchThreshold,
+            minCentering: settings.effectiveMinCentering
         )
         skipped = scan.skipped
         matched = Self.ordered(scan.matched, order: settings.order)

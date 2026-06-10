@@ -35,12 +35,22 @@ nonisolated struct SourcePhoto: Identifiable, Sendable, Codable, Equatable {
     var selectionIndex: Int
     /// Analyse des visages, calculée à l'import (nil = pas encore analysée).
     var analysis: SourceFaceAnalysis?
+    /// Gardée manuellement (tri par swipe) : incluse au montage même sous
+    /// les seuils de reconnaissance/centrage.
+    var forceInclude: Bool?
 
-    init(id: String, creationDate: Date?, selectionIndex: Int, analysis: SourceFaceAnalysis? = nil) {
+    init(
+        id: String,
+        creationDate: Date?,
+        selectionIndex: Int,
+        analysis: SourceFaceAnalysis? = nil,
+        forceInclude: Bool? = nil
+    ) {
         self.id = id
         self.creationDate = creationDate
         self.selectionIndex = selectionIndex
         self.analysis = analysis
+        self.forceInclude = forceInclude
     }
 
     /// Meilleur visage de la photo face à une identité : (visage, similarité).
@@ -60,10 +70,26 @@ nonisolated struct MatchedPhoto: Identifiable, Sendable {
     let subjectLeftEye: CGPoint
     /// Œil droit anatomique du sujet (à gauche à l'écran), normalisé top-left.
     let subjectRightEye: CGPoint
+    /// Centre de la bouche, normalisé top-left (pour le morphing).
+    var mouthCenter: CGPoint?
     /// Similarité cosinus avec le prototype de la personne.
     let score: Float
 
     var id: String { source.id }
+
+    init(
+        source: SourcePhoto,
+        subjectLeftEye: CGPoint,
+        subjectRightEye: CGPoint,
+        mouthCenter: CGPoint? = nil,
+        score: Float
+    ) {
+        self.source = source
+        self.subjectLeftEye = subjectLeftEye
+        self.subjectRightEye = subjectRightEye
+        self.mouthCenter = mouthCenter
+        self.score = score
+    }
 }
 
 /// Photo source écartée du montage, avec la raison.
@@ -72,12 +98,14 @@ nonisolated struct SkippedPhoto: Identifiable, Sendable {
         case loadFailed
         case noFaceDetected
         case noMatch(bestScore: Float)
+        case offCenter(score: Double)
 
         var label: String {
             switch self {
             case .loadFailed: "Chargement impossible"
             case .noFaceDetected: "Aucun visage détecté"
             case .noMatch(let score): "Personne non reconnue (score \(String(format: "%.2f", score)))"
+            case .offCenter(let score): "Visage trop décentré (\(Int((score * 100).rounded())) %)"
             }
         }
     }

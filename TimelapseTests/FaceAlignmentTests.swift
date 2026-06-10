@@ -122,24 +122,24 @@ struct FaceAlignmentTests {
         #expect(abs(framing.center.y - 0.5) < 1e-6)
     }
 
-    /// Les réglages priorisent le cadrage de référence sur le zoom progressif.
+    /// Les réglages priorisent le cadrage de référence sur le cadrage standard.
     @Test func settingsFramingPrefersReference() {
         var settings = MontageSettings()
-        settings.progressiveZoom = true
         settings.referenceFraming = ReferenceFraming(
             sourceID: "x",
             center: CGPoint(x: 0.3, y: 0.6),
             eyeDistance: 0.25
         )
-        let framing = settings.framing(frameIndex: 0, totalFrames: 10)
+        let framing = settings.framing
         #expect(framing.eyeDistancePerc == 0.25)
         #expect(framing.centerXPerc == 0.3)
         #expect(framing.centerYPerc == 0.6)
 
         settings.referenceFraming = nil
-        let standard = settings.framing(frameIndex: 0, totalFrames: 10)
+        let standard = settings.framing
         #expect(standard.centerXPerc == 0.5)
-        #expect(abs(standard.eyeDistancePerc - (1 - 2 * settings.zoomStart)) < 1e-9)
+        #expect(abs(standard.eyeDistancePerc - (1 - 2 * settings.eyePercentage)) < 1e-9)
+        #expect(abs(standard.centerYPerc - settings.eyePercentage) < 1e-9)
     }
 
     /// Le centre inter-yeux atterrit à (S/2, perc·S) — invariant imutils.

@@ -93,7 +93,8 @@ actor FaceProcessingPipeline {
     nonisolated static func match(
         sources: [SourcePhoto],
         identity: PersonIdentity,
-        threshold: Float
+        threshold: Float,
+        minCentering: Double = 0
     ) -> ScanResult {
         var result = ScanResult()
         for source in sources {
@@ -109,15 +110,22 @@ actor FaceProcessingPipeline {
                 result.skipped.append(SkippedPhoto(id: source.id, reason: .noFaceDetected))
                 continue
             }
-            if best.score >= threshold {
+            let isForced = source.forceInclude == true
+            if !isForced && best.score < threshold {
+                result.skipped.append(SkippedPhoto(id: source.id, reason: .noMatch(bestScore: best.score)))
+            } else if !isForced && best.face.geometry.centeringScore < minCentering {
+                result.skipped.append(SkippedPhoto(
+                    id: source.id,
+                    reason: .offCenter(score: best.face.geometry.centeringScore)
+                ))
+            } else {
                 result.matched.append(MatchedPhoto(
                     source: source,
                     subjectLeftEye: best.face.geometry.subjectLeftEye,
                     subjectRightEye: best.face.geometry.subjectRightEye,
+                    mouthCenter: best.face.geometry.mouthCenter,
                     score: best.score
                 ))
-            } else {
-                result.skipped.append(SkippedPhoto(id: source.id, reason: .noMatch(bestScore: best.score)))
             }
         }
         return result

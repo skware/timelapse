@@ -321,6 +321,8 @@ private struct ReferenceCard: View {
                             let tilt = geometry.tiltDegrees(imageAspectRatio: uiImage.size.width / uiImage.size.height)
                             Label("\(tilt, format: .number.precision(.fractionLength(0)))°", systemImage: "angle")
                         }
+                        // centrage du visage dans la photo
+                        Label("\(Int((geometry.centeringScore * 100).rounded())) %", systemImage: "scope")
                         Spacer()
                     }
                     .foregroundStyle(.secondary)

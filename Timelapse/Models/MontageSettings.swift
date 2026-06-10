@@ -7,7 +7,7 @@ import Foundation
 import CoreGraphics
 
 /// Réglages d'un montage. Reprend les paramètres du pipeline Python
-/// (fps, ordre, closeness/zoom progressif, taille de sortie).
+/// (fps, ordre, closeness/cadrage, taille de sortie).
 nonisolated struct MontageSettings: Sendable, Equatable, Codable {
     enum Order: String, CaseIterable, Sendable, Codable {
         case selection      // ordre de la liste (manuel)
@@ -26,41 +26,42 @@ nonisolated struct MontageSettings: Sendable, Equatable, Codable {
     var format: ExportFormat = .mp4
     /// Côté (px) des frames carrées de sortie.
     var outputSize: CGFloat = 800
-    /// Position des yeux dans la frame en mode cadrage fixe (équivalent
-    /// desired_left_eye_percs, 0.2–0.49). Petit = visage grand (cadrage
-    /// serré), grand = visage petit / image entière visible (cadrage large).
-    /// 0.40 ≈ image quasi entière, 0.49 ≈ visage lointain.
-    var eyePercentage: CGFloat = 0.45
-    /// Zoom progressif (défaut) : interpole eyePercentage de zoomStart à
-    /// zoomEnd sur la durée (start_closeness → end_closeness du script
-    /// Python). Le script affiche 0.40→0.49 par défaut mais le GIF d'origine
-    /// a été rendu sur une plage plus douce (~0.40→0.45) — à 0.49 l'image
-    /// devient minuscule (yeux à 2 % de la largeur).
-    var progressiveZoom: Bool = true
-    var zoomStart: CGFloat = 0.40
-    var zoomEnd: CGFloat = 0.45
+    /// Position des yeux dans la frame (équivalent desired_left_eye_percs,
+    /// 0.2–0.49). Petit = visage grand (cadrage serré), grand = visage petit
+    /// / image entière visible (cadrage large). 0.40 ≈ image quasi entière.
+    var eyePercentage: CGFloat = 0.42
     /// Seuil de similarité cosinus pour considérer un visage comme la personne cible.
     var matchThreshold: Float = 0.45
+    /// Centrage minimum du visage dans la photo (0 = désactivé) : les photos
+    /// au visage trop excentré sont écartées (bords noirs après alignement).
+    var minCentering: Double? = nil
+
+    var effectiveMinCentering: Double { minCentering ?? 0 }
     /// Cadrage copié d'une photo modèle (prioritaire sur eyePercentage/zoom).
     var referenceFraming: ReferenceFraming? = nil
-    /// Fondu enchaîné entre les photos (optionnel ; Bool? pour rester
-    /// décodable avec les réglages persistés antérieurs).
+    /// Transition entre les photos.
+    enum Transition: String, CaseIterable, Sendable, Codable {
+        case none       // coupe franche (effet d'origine)
+        case crossfade  // fondu simple
+        case morph      // fondu + déformation du visage de A vers B
+    }
+
+    /// nil = jamais choisi (compat : retombe sur l'ancien toggle crossfade).
+    var transition: Transition? = nil
+    /// Ancien réglage (conservé pour décoder les TimeFaces antérieurs).
     var crossfade: Bool? = nil
 
-    var isCrossfadeEnabled: Bool { crossfade ?? false }
+    var effectiveTransition: Transition {
+        transition ?? ((crossfade ?? false) ? .crossfade : .none)
+    }
+
+    var isCrossfadeEnabled: Bool { effectiveTransition != .none }
     /// Part du temps de chaque photo passée en transition.
     static let crossfadeRatio: Double = 0.4
 
-    /// eyePercentage effectif pour la frame `index` sur `total`.
-    func eyePercentage(frameIndex: Int, totalFrames: Int) -> CGFloat {
-        guard progressiveZoom, totalFrames > 1 else { return eyePercentage }
-        let t = CGFloat(frameIndex) / CGFloat(totalFrames - 1)
-        return zoomStart + (zoomEnd - zoomStart) * t
-    }
-
-    /// Cibles de cadrage de la frame `index` : distance inter-yeux et centre
-    /// des yeux, en fractions du côté de la frame.
-    func framing(frameIndex: Int, totalFrames: Int) -> FrameFraming {
+    /// Cibles de cadrage des frames : distance inter-yeux et centre des
+    /// yeux, en fractions du côté de la frame.
+    var framing: FrameFraming {
         if let reference = referenceFraming {
             return FrameFraming(
                 eyeDistancePerc: min(max(reference.eyeDistance, 0.02), 0.9),
@@ -68,8 +69,7 @@ nonisolated struct MontageSettings: Sendable, Equatable, Codable {
                 centerYPerc: min(max(reference.center.y, 0.1), 0.9)
             )
         }
-        let perc = eyePercentage(frameIndex: frameIndex, totalFrames: totalFrames)
-        return FrameFraming(eyeDistancePerc: 1 - 2 * perc, centerXPerc: 0.5, centerYPerc: perc)
+        return FrameFraming(eyeDistancePerc: 1 - 2 * eyePercentage, centerXPerc: 0.5, centerYPerc: eyePercentage)
     }
 }
 

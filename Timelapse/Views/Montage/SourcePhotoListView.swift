@@ -24,10 +24,27 @@ struct SourcePhotoListView: View {
 
     @State private var isShowingPicker = false
     @State private var isShowingAlbumPicker = false
-    /// Photos en cours d'analyse (détection + embeddings), par identifiant.
-    @State private var analyzingIDs: Set<String> = []
+    @State private var isShowingReview = false
+    /// Suppression de masse en attente de confirmation.
+    @State private var pendingRemoval: PendingRemoval?
+
+    struct PendingRemoval: Identifiable {
+        let id = UUID()
+        let sectionTitle: String
+        let sources: [SourcePhoto]
+    }
     /// Photo affichée en plein écran (tap sur la vignette).
     @State private var previewedSource: SourcePhoto?
+    /// Classification mémoïsée (sections + matching), calculée hors main thread.
+    @State private var classification = SourceClassification()
+
+    nonisolated struct SourceClassification: Sendable {
+        var noFace: [SourcePhoto] = []
+        var discarded: [SourcePhoto] = []
+        /// Section principale, dans l'ordre du montage.
+        var displayed: [SourcePhoto] = []
+        var matches: [String: SourceMatch] = [:]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -41,25 +58,38 @@ struct SourcePhotoListView: View {
             .padding(.vertical, 8)
 
             List {
-                // Visage trouvé mais sous le seuil de reconnaissance :
-                // à vérifier (mauvaise photo ? seuil trop strict ?).
+                // Photos écartées (sous le seuil ou trop décentrées) :
+                // tri une par une, façon Tinder, via « Vérifier maintenant ».
                 if !discardedSources.isEmpty {
                     Section {
-                        ForEach(discardedSources) { source in
-                            SourcePhotoRow(
-                                source: source,
-                                match: identity.flatMap { source.bestMatch(identity: $0) },
-                                threshold: threshold,
-                                onTapImage: { previewedSource = source }
-                            )
-                            .moveDisabled(true)
+                        Button {
+                            isShowingReview = true
+                        } label: {
+                            HStack {
+                                Label {
+                                    Text("^[\(discardedSources.count) photo](inflect: true) à trier")
+                                } icon: {
+                                    Image(systemName: "rectangle.stack.badge.person.crop")
+                                }
+                                Spacer()
+                                Text("Vérifier maintenant")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
                         }
-                        .onDelete { deleteSources(at: $0, in: discardedSources) }
+                        .foregroundStyle(.primary)
                     } header: {
-                        Label("À vérifier", systemImage: "questionmark.circle.fill")
-                            .foregroundStyle(.orange)
+                        HStack {
+                            Label("À vérifier", systemImage: "questionmark.circle.fill")
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Tout retirer", role: .destructive) {
+                                pendingRemoval = PendingRemoval(sectionTitle: "À vérifier", sources: discardedSources)
+                            }
+                            .font(.footnote)
+                        }
                     } footer: {
-                        Text("La personne n'y est pas reconnue avec assez de confiance — ces photos seront écartées du montage. Vérifiez la photo ou baissez le seuil de reconnaissance.")
+                        Text("La personne n'y est pas reconnue avec assez de confiance, ou le visage est trop décentré. Balayez chaque photo : à droite pour la garder quand même, à gauche pour la retirer.")
                     }
                 }
 
@@ -77,8 +107,15 @@ struct SourcePhotoListView: View {
                         }
                         .onDelete { deleteSources(at: $0, in: noFaceSources) }
                     } header: {
-                        Label("Visage non détecté", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                        HStack {
+                            Label("Visage non détecté", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Button("Tout retirer", role: .destructive) {
+                                pendingRemoval = PendingRemoval(sectionTitle: "Visage non détecté", sources: noFaceSources)
+                            }
+                            .font(.footnote)
+                        }
                     } footer: {
                         Text("Ces photos seront écartées du montage.")
                     }
@@ -88,9 +125,8 @@ struct SourcePhotoListView: View {
                     ForEach(displayedSources) { source in
                         SourcePhotoRow(
                             source: source,
-                            match: identity.flatMap { source.bestMatch(identity: $0) },
+                            match: classification.matches[source.id],
                             threshold: threshold,
-                            isAnalyzing: analyzingIDs.contains(source.id),
                             isFramingReference: settings.referenceFraming?.sourceID == source.id,
                             onTapImage: { previewedSource = source }
                         )
@@ -114,6 +150,16 @@ struct SourcePhotoListView: View {
                     }
                     .onMove(perform: moveSources)
                     .onDelete { deleteSources(at: $0, in: displayedSources) }
+                } header: {
+                    HStack {
+                        Label("Reconnues", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("Tout retirer", role: .destructive) {
+                            pendingRemoval = PendingRemoval(sectionTitle: "Reconnues", sources: displayedSources)
+                        }
+                        .font(.footnote)
+                    }
                 } footer: {
                     Text(footerText)
                 }
@@ -121,12 +167,37 @@ struct SourcePhotoListView: View {
         }
         .navigationTitle("^[\(sources.count) photo](inflect: true)")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await analyzePendingSources() }
+        .onAppear { reclassify() }
+        .onChange(of: sources) { reclassify() }
+        .onChange(of: settings) { reclassify() }
+        .onChange(of: identity) { reclassify() }
+        .alert(
+            "Retirer ces photos ?",
+            isPresented: Binding(
+                get: { pendingRemoval != nil },
+                set: { if !$0 { pendingRemoval = nil } }
+            ),
+            presenting: pendingRemoval
+        ) { removal in
+            Button("Retirer", role: .destructive) {
+                removeAll(removal.sources)
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: { removal in
+            Text("^[\(removal.sources.count) photo](inflect: true) de la section « \(removal.sectionTitle) » seront retirées de la sélection. Elles restent dans votre photothèque.")
+        }
         .sheet(item: $previewedSource) { source in
             SourcePhotoPreviewSheet(
                 source: source,
                 settings: $settings,
                 identity: identity
+            )
+        }
+        .fullScreenCover(isPresented: $isShowingReview) {
+            ReviewSwipeView(
+                sources: $sources,
+                identity: identity,
+                settings: settings
             )
         }
         .toolbar {
@@ -155,7 +226,7 @@ struct SourcePhotoListView: View {
                     return source
                 }
                 reindex()
-                Task { await analyzePendingSources() }
+                // l'analyse est déclenchée par l'éditeur (onChange de sources)
             }
             .ignoresSafeArea()
         }
@@ -167,76 +238,96 @@ struct SourcePhotoListView: View {
                 guard !additions.isEmpty else { return }
                 sources.append(contentsOf: additions)
                 reindex()
-                Task { await analyzePendingSources() }
+                // l'analyse est déclenchée par l'éditeur (onChange de sources)
             }
         }
     }
 
-    /// Analyse immédiatement les photos jamais analysées (spinner par photo).
-    private func analyzePendingSources() async {
-        let pending = sources.filter { $0.analysis == nil }
-        guard !pending.isEmpty, analyzingIDs.isEmpty else { return }
-        analyzingIDs = Set(pending.map(\.id))
-        defer { analyzingIDs = [] }
+    // raccourcis vers la classification mémoïsée
+    private var noFaceSources: [SourcePhoto] { classification.noFace }
+    private var discardedSources: [SourcePhoto] { classification.discarded }
+    private var displayedSources: [SourcePhoto] { classification.displayed }
 
-        let analyses = await FaceProcessingPipeline.shared.analyzeSources(pending)
-        sources = sources.map { source in
-            var source = source
-            if source.analysis == nil { source.analysis = analyses[source.id] }
-            return source
+    /// Recalcule la classification HORS du main thread — le matching
+    /// (décodage des embeddings + cosinus) et l'ordre optimisé (TSP O(N²))
+    /// coûtent trop cher pour être des computed appelés à chaque render.
+    private func reclassify() {
+        let snapshot = sources
+        let identitySnapshot = identity
+        let thresholdSnapshot = threshold
+        let centeringSnapshot = settings.effectiveMinCentering
+        let orderSnapshot = order
+        Task {
+            classification = await Self.classify(
+                sources: snapshot,
+                identity: identitySnapshot,
+                threshold: thresholdSnapshot,
+                minCentering: centeringSnapshot,
+                order: orderSnapshot
+            )
         }
     }
 
-    /// Photos analysées dont AUCUN visage n'a été détecté.
-    private var noFaceSources: [SourcePhoto] {
-        sources.filter { $0.analysis?.faces.isEmpty == true }
-    }
+    @concurrent
+    nonisolated private static func classify(
+        sources: [SourcePhoto],
+        identity: PersonIdentity?,
+        threshold: Float,
+        minCentering: Double,
+        order: MontageSettings.Order
+    ) async -> SourceClassification {
+        var result = SourceClassification()
+        var kept: [SourcePhoto] = []
 
-    /// Photos avec visage(s) mais dont le meilleur score est sous le seuil :
-    /// elles seront écartées du montage → à vérifier.
-    private var discardedSources: [SourcePhoto] {
-        guard let identity else { return [] }
-        return sources.filter { source in
-            guard source.analysis?.faces.isEmpty == false,
-                  let best = source.bestMatch(identity: identity) else { return false }
-            return best.score < threshold
+        for source in sources {
+            if source.analysis?.faces.isEmpty == true {
+                result.noFace.append(source)
+                continue
+            }
+            guard let identity, let best = source.bestMatch(identity: identity) else {
+                kept.append(source)  // en cours d'analyse ou sans identité
+                continue
+            }
+            result.matches[source.id] = SourceMatch(face: best.face, score: best.score)
+            let isDiscarded = source.forceInclude != true
+                && (best.score < threshold
+                    || best.face.geometry.centeringScore < minCentering)
+            if isDiscarded {
+                result.discarded.append(source)
+            } else {
+                kept.append(source)
+            }
         }
-    }
 
-    /// Sources de la section principale (reconnues ou en cours d'analyse),
-    /// dans l'ordre du montage sélectionné.
-    private var displayedSources: [SourcePhoto] {
-        let excluded = Set((noFaceSources + discardedSources).map(\.id))
-        let usable = sources.filter { !excluded.contains($0.id) }
         switch order {
         case .selection:
-            return usable
+            result.displayed = kept
         case .chronological:
-            return usable.sorted {
+            result.displayed = kept.sorted {
                 let lhs = $0.creationDate ?? .distantFuture
                 let rhs = $1.creationDate ?? .distantFuture
                 if lhs != rhs { return lhs < rhs }
                 return $0.selectionIndex < $1.selectionIndex
             }
         case .optimized:
-            guard let identity else { return usable }
             var matched: [MatchedPhoto] = []
             var unmatched: [SourcePhoto] = []
-            for source in usable {
-                if let best = source.bestMatch(identity: identity) {
+            for source in kept {
+                if let match = result.matches[source.id] {
                     matched.append(MatchedPhoto(
                         source: source,
-                        subjectLeftEye: best.face.geometry.subjectLeftEye,
-                        subjectRightEye: best.face.geometry.subjectRightEye,
-                        score: best.score
+                        subjectLeftEye: match.face.geometry.subjectLeftEye,
+                        subjectRightEye: match.face.geometry.subjectRightEye,
+                        score: match.score
                     ))
                 } else {
                     unmatched.append(source)
                 }
             }
             // photos en attente d'analyse à la fin
-            return MontageOrderOptimizer.optimizedOrder(matched).map(\.source) + unmatched
+            result.displayed = MontageOrderOptimizer.optimizedOrder(matched).map(\.source) + unmatched
         }
+        return result
     }
 
     private var footerText: String {
@@ -271,6 +362,13 @@ struct SourcePhotoListView: View {
         reindex()
     }
 
+    /// Retire toutes les photos d'une section (bouton du header).
+    private func removeAll(_ section: [SourcePhoto]) {
+        let ids = Set(section.map(\.id))
+        sources.removeAll { ids.contains($0.id) }
+        reindex()
+    }
+
     /// L'ordre manuel fait référence : réaligne selectionIndex sur la liste.
     private func reindex() {
         for index in sources.indices {
@@ -279,10 +377,17 @@ struct SourcePhotoListView: View {
     }
 }
 
+/// Visage retenu + score d'une photo, mémoïsés par la classification.
+nonisolated struct SourceMatch: Sendable {
+    let face: AnalyzedFace
+    let score: Float
+}
+
 private struct SourcePhotoRow: View {
     let source: SourcePhoto
-    let match: (face: AnalyzedFace, score: Float)?
+    let match: SourceMatch?
     let threshold: Float
+    var minCentering: Double = 0
     var isAnalyzing = false
     var isFramingReference = false
     var onTapImage: () -> Void = {}
@@ -316,6 +421,10 @@ private struct SourcePhotoRow: View {
                         )
                         Label("\(tilt, format: .number.precision(.fractionLength(1)))°", systemImage: "angle")
                             .foregroundStyle(.secondary)
+                        // centrage du visage dans la photo
+                        let centering = Int((match.face.geometry.centeringScore * 100).rounded())
+                        Label("\(centering) %", systemImage: "scope")
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .font(.footnote)
@@ -346,12 +455,24 @@ private struct SourcePhotoRow: View {
                 .foregroundStyle(.red)
         } else if let match {
             let percent = Int((max(0, min(1, match.score)) * 100).rounded())
-            Label(
-                match.score >= threshold ? "Confiance : \(percent) %" : "Confiance : \(percent) % (sous le seuil)",
-                systemImage: match.score >= threshold ? "checkmark.seal.fill" : "questionmark.circle"
-            )
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(match.score >= threshold ? .green : .orange)
+            if source.forceInclude == true {
+                Label("Gardée : \(percent) %", systemImage: "hand.thumbsup.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+            } else if match.score < threshold {
+                Label("Confiance : \(percent) % (sous le seuil)", systemImage: "questionmark.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+            } else if match.face.geometry.centeringScore < minCentering {
+                let centering = Int((match.face.geometry.centeringScore * 100).rounded())
+                Label("Trop décentrée : \(centering) %", systemImage: "scope")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+            } else {
+                Label("Confiance : \(percent) %", systemImage: "checkmark.seal.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.green)
+            }
         } else {
             Label("Confiance : —", systemImage: "checkmark.seal")
                 .font(.subheadline)
@@ -361,9 +482,13 @@ private struct SourcePhotoRow: View {
 }
 
 /// Vignette d'un PHAsset chargée en asynchrone, avec ovale sur le visage.
-private struct SourceThumbnailView: View {
+struct SourceThumbnailView: View {
     let assetIdentifier: String
     let faceGeometry: ReferenceFaceGeometry?
+    /// Côté de chargement (240 pour les rows, plus grand pour les cartes).
+    var loadSide: CGFloat = 240
+    /// .fill pour les vignettes carrées (rognées), .fit pour voir l'image entière.
+    var displayMode: ContentMode = .fill
     @State private var image: UIImage?
 
     var body: some View {
@@ -371,7 +496,7 @@ private struct SourceThumbnailView: View {
             if let image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .aspectRatio(contentMode: displayMode)
                     .overlay {
                         if let faceGeometry {
                             FaceOvalOverlay(geometry: faceGeometry, imageSize: image.size)
@@ -384,7 +509,7 @@ private struct SourceThumbnailView: View {
             }
         }
         .task(id: assetIdentifier) {
-            image = await Self.loadThumbnail(assetIdentifier: assetIdentifier)
+            image = await Self.loadImage(assetIdentifier: assetIdentifier, side: loadSide)
         }
     }
 

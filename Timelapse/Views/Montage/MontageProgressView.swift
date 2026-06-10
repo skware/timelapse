@@ -79,11 +79,19 @@ struct MontageProgressView: View {
     private var resultView: some View {
         ScrollView {
             VStack(spacing: 20) {
-                AnimatedFramesView(
-                    frames: viewModel.previewFrames,
-                    fps: viewModel.settings.fps,
-                    crossfade: viewModel.settings.isCrossfadeEnabled
-                )
+                Group {
+                    if let url = viewModel.exportURL {
+                        // lecture du fichier exporté lui-même : transitions
+                        // et morphing rendus exactement comme à l'export
+                        MontagePlayerView(url: url)
+                    } else {
+                        AnimatedFramesView(
+                            frames: viewModel.previewFrames,
+                            fps: viewModel.settings.fps,
+                            crossfade: viewModel.settings.isCrossfadeEnabled
+                        )
+                    }
+                }
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)

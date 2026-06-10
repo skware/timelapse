@@ -155,9 +155,9 @@ struct PipelineEndToEndTests {
         )
         #expect(gifSize > 5_000, "GIF trop petit (\(gifSize) octets)")
 
-        // Export MP4 avec fondu enchaîné : même durée, frames intermédiaires
+        // Export MP4 avec morphing : même durée, frames intermédiaires
         var fadeSettings = mp4Settings
-        fadeSettings.crossfade = true
+        fadeSettings.transition = .morph
         let faded = try await MontageExporter.shared.export(
             frames: ordered, settings: fadeSettings, imageProvider: provider
         ) { _, _ in }

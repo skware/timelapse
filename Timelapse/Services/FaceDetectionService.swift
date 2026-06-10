@@ -28,6 +28,9 @@ nonisolated struct DetectedFace: Sendable {
     var mouthSize: CGSize?
     /// Yaw Vision en degrés (0 = de face, positif = vers la gauche de l'image).
     var yawDegrees: Double?
+    /// Qualité de capture Vision (0–1) : netteté, exposition, occlusion et
+    /// pose agrégées — comparable entre photos d'une même personne.
+    var captureQuality: Float?
 
     var eyesCenter: CGPoint {
         CGPoint(x: (subjectLeftEye.x + subjectRightEye.x) / 2,
@@ -49,7 +52,8 @@ nonisolated struct DetectedFace: Sendable {
                                      y: subjectRightEye.y / imageHeight),
             mouthCenter: mouthCenter.map { CGPoint(x: $0.x / imageWidth, y: $0.y / imageHeight) },
             mouthSize: mouthSize.map { CGSize(width: $0.width / imageWidth, height: $0.height / imageHeight) },
-            yawDegrees: yawDegrees
+            yawDegrees: yawDegrees,
+            captureQuality: captureQuality
         )
     }
 }
@@ -64,6 +68,7 @@ nonisolated enum FaceDetectionService {
     static func detectFaces(in image: CGImage) throws -> [DetectedFace] {
         let imageSize = CGSize(width: image.width, height: image.height)
         var best: [DetectedFace] = []
+        var bestObservations: [VNFaceObservation] = []
 
         for _ in 0..<3 {
             let request = VNDetectFaceLandmarksRequest()
@@ -72,13 +77,29 @@ nonisolated enum FaceDetectionService {
             try handler.perform([request])
 
             let observations = request.results ?? []
-            let faces = observations.compactMap { observation in
-                face(from: observation, imageSize: imageSize)
+            let plausible = observations.compactMap { observation in
+                face(from: observation, imageSize: imageSize).map { (observation, $0) }
             }
-            if faces.count > best.count {
-                best = faces
+            if plausible.count > best.count {
+                best = plausible.map(\.1)
+                bestObservations = plausible.map(\.0)
             }
             if best.count == observations.count { break }  // tous plausibles
+        }
+
+        // Qualité de capture (netteté/exposition/occlusion/pose agrégées,
+        // 0–1) sur les visages retenus. Enrichissement optionnel : un échec
+        // de cette requête n'invalide pas la détection.
+        if !bestObservations.isEmpty {
+            let qualityRequest = VNDetectFaceCaptureQualityRequest()
+            configureComputeDevice(of: qualityRequest)
+            qualityRequest.inputFaceObservations = bestObservations
+            let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+            try? handler.perform([qualityRequest])
+            for (index, observation) in (qualityRequest.results ?? []).enumerated()
+            where index < best.count {
+                best[index].captureQuality = observation.faceCaptureQuality
+            }
         }
         return best
     }

@@ -9,6 +9,12 @@ import SwiftUI
 
 struct MontageSettingsSection: View {
     @Binding var settings: MontageSettings
+    /// Photos sources + identité de la personne (pour le choix de la photo
+    /// de cadrage) — vides hors contexte TimeFace.
+    var sources: [SourcePhoto] = []
+    var identity: PersonIdentity? = nil
+
+    @State private var isShowingFramingPicker = false
 
     var body: some View {
         Section("Réglages") {
@@ -28,10 +34,14 @@ struct MontageSettingsSection: View {
                 Slider(value: $settings.fps, in: 1...12, step: 1)
             }
 
-            Toggle("Fondu enchaîné", isOn: Binding(
-                get: { settings.isCrossfadeEnabled },
-                set: { settings.crossfade = $0 }
-            ))
+            Picker("Transition", selection: Binding(
+                get: { settings.effectiveTransition },
+                set: { settings.transition = $0 }
+            )) {
+                Text("Aucune").tag(MontageSettings.Transition.none)
+                Text("Fondu").tag(MontageSettings.Transition.crossfade)
+                Text("Morphing").tag(MontageSettings.Transition.morph)
+            }
         }
 
         Section {
@@ -45,24 +55,39 @@ struct MontageSettingsSection: View {
                     .font(.footnote)
                 }
             } else {
-                Toggle("Zoom progressif", isOn: $settings.progressiveZoom)
-                if !settings.progressiveZoom {
-                    VStack(alignment: .leading) {
+                VStack(alignment: .leading) {
+                    Text("Cadrage")
+                    Slider(value: $settings.eyePercentage, in: 0.30...0.49, step: 0.01) {
                         Text("Cadrage")
-                        Slider(value: $settings.eyePercentage, in: 0.30...0.49, step: 0.01) {
-                            Text("Cadrage")
-                        } minimumValueLabel: {
-                            Image(systemName: "plus.magnifyingglass")
-                        } maximumValueLabel: {
-                            Image(systemName: "minus.magnifyingglass")
-                        }
+                    } minimumValueLabel: {
+                        Image(systemName: "plus.magnifyingglass")
+                    } maximumValueLabel: {
+                        Image(systemName: "minus.magnifyingglass")
                     }
                 }
             }
+            Button {
+                isShowingFramingPicker = true
+            } label: {
+                Label(
+                    settings.referenceFraming == nil
+                        ? "Choisir une photo de référence"
+                        : "Changer la photo de référence",
+                    systemImage: "person.crop.rectangle"
+                )
+            }
+            .disabled(sources.isEmpty)
         } header: {
             Text("Cadrage")
         } footer: {
             Text(footerText)
+        }
+        .sheet(isPresented: $isShowingFramingPicker) {
+            FramingPhotoPickerView(
+                sources: sources,
+                identity: identity,
+                settings: $settings
+            )
         }
 
         Section {
@@ -76,8 +101,21 @@ struct MontageSettingsSection: View {
                     in: 0.2...0.8, step: 0.05
                 )
             }
+            VStack(alignment: .leading) {
+                let centering = settings.effectiveMinCentering
+                Text(centering == 0
+                    ? "Centrage minimum : désactivé"
+                    : "Centrage minimum : \(Int((centering * 100).rounded())) %")
+                Slider(
+                    value: Binding(
+                        get: { settings.effectiveMinCentering },
+                        set: { settings.minCentering = $0 }
+                    ),
+                    in: 0...0.8, step: 0.05
+                )
+            }
         } footer: {
-            Text("Baissez le seuil si trop de photos sont écartées, augmentez-le si une autre personne est reconnue par erreur.")
+            Text("Baissez le seuil de reconnaissance si trop de photos sont écartées, augmentez-le si une autre personne est reconnue par erreur. Le centrage minimum écarte les photos au visage trop excentré (bords noirs après alignement).")
         }
     }
 
@@ -85,15 +123,16 @@ struct MontageSettingsSection: View {
         var parts: [String] = []
         if settings.referenceFraming != nil {
             parts.append("Toutes les photos adoptent le cadrage de la photo choisie dans la liste (position et taille du visage).")
-        } else if settings.progressiveZoom {
-            parts.append("L'image entière reste visible et le cadrage s'élargit progressivement au fil du montage, comme dans l'effet d'origine.")
         } else {
-            parts.append("Cadrage constant : la loupe règle la taille du visage dans la frame.")
+            parts.append("La loupe règle la taille du visage dans la frame.")
+        }
+        if settings.effectiveTransition == .morph {
+            parts.append("Morphing : le visage se déforme progressivement d'une photo à l'autre pendant le fondu.")
         }
         if settings.format == .gif {
             parts.append("Le GIF est limité à \(Int(MontageExporter.gifMaxSide)) px de côté pour garder un fichier raisonnable.")
             if settings.isCrossfadeEnabled {
-                parts.append("Le fondu ajoute des images intermédiaires et alourdit le GIF.")
+                parts.append("Les transitions ajoutent des images intermédiaires et alourdissent le GIF.")
             }
         }
         return parts.joined(separator: " ")

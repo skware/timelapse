@@ -66,23 +66,48 @@ actor MontageExporter {
         let fileName = "Timelapse-\(UUID().uuidString).\(settings.format == .gif ? "gif" : "mp4")"
         let url = directory.appendingPathComponent(fileName)
 
-        /// Rend la frame alignée `index` (nil si la photo ne se recharge pas).
-        func renderFrame(_ index: Int) async -> CGImage? {
+        // Cibles des yeux dans la frame (identiques pour toutes les photos) —
+        // points fixes du morphing.
+        let framing = settings.framing
+        let eyeTargets = (
+            left: CGPoint(x: (framing.centerXPerc + framing.eyeDistancePerc / 2) * evenSide,
+                          y: framing.centerYPerc * evenSide),
+            right: CGPoint(x: (framing.centerXPerc - framing.eyeDistancePerc / 2) * evenSide,
+                           y: framing.centerYPerc * evenSide)
+        )
+
+        /// Rend la frame alignée `index` (nil si la photo ne se recharge pas),
+        /// avec la position de la bouche dans la frame (pour le morphing).
+        func renderFrame(_ index: Int) async -> RenderedFrame? {
             let matched = frames[index]
             guard let cgImage = await provider(matched.source.id) else { return nil }
 
             let width = CGFloat(cgImage.width)
             let height = CGFloat(cgImage.height)
+            let subjectLeft = CGPoint(x: matched.subjectLeftEye.x * width,
+                                      y: matched.subjectLeftEye.y * height)
+            let subjectRight = CGPoint(x: matched.subjectRightEye.x * width,
+                                       y: matched.subjectRightEye.y * height)
             let aligned = FaceAlignment.alignedImage(
                 CIImage(cgImage: cgImage),
-                subjectLeftEye: CGPoint(x: matched.subjectLeftEye.x * width,
-                                        y: matched.subjectLeftEye.y * height),
-                subjectRightEye: CGPoint(x: matched.subjectRightEye.x * width,
-                                         y: matched.subjectRightEye.y * height),
+                subjectLeftEye: subjectLeft,
+                subjectRightEye: subjectRight,
                 outputSize: evenSide,
-                framing: settings.framing(frameIndex: index, totalFrames: frames.count)
+                framing: framing
             )
-            return FrameRenderer.renderCGImage(aligned)
+            guard let rendered = FrameRenderer.renderCGImage(aligned) else { return nil }
+
+            // bouche → repère de la frame, via la même matrice d'alignement
+            let alignMatrix = FaceAlignment.transform(
+                subjectLeftEye: subjectLeft,
+                subjectRightEye: subjectRight,
+                outputSize: evenSide,
+                framing: framing
+            )
+            let mouth = matched.mouthCenter.map {
+                CGPoint(x: $0.x * width, y: $0.y * height).applying(alignMatrix)
+            }
+            return RenderedFrame(cgImage: rendered, mouth: mouth)
         }
 
         var previewFrames: [UIImage] = []
@@ -101,7 +126,8 @@ actor MontageExporter {
         case .gif:
             try await exportGIF(
                 to: url, frameCount: frames.count, fps: settings.fps,
-                crossfade: settings.isCrossfadeEnabled,
+                transition: settings.effectiveTransition,
+                eyeTargets: eyeTargets, side: evenSide,
                 renderFrame: renderFrame,
                 onFrame: { appendPreview($0) },
                 progress: progress
@@ -109,7 +135,8 @@ actor MontageExporter {
         case .mp4:
             try await exportMP4(
                 to: url, frameCount: frames.count, fps: settings.fps, side: evenSide,
-                crossfade: settings.isCrossfadeEnabled,
+                transition: settings.effectiveTransition,
+                eyeTargets: eyeTargets,
                 renderFrame: renderFrame,
                 onFrame: { appendPreview($0) },
                 progress: progress
@@ -117,6 +144,36 @@ actor MontageExporter {
         }
 
         return Output(url: url, previewFrames: previewFrames)
+    }
+
+    /// Frame alignée rendue + position de la bouche dans son repère.
+    private struct RenderedFrame {
+        let cgImage: CGImage
+        let mouth: CGPoint?
+        var ciImage: CIImage { CIImage(cgImage: cgImage) }
+    }
+
+    /// Frame de transition entre deux frames, selon le style choisi.
+    private func transitionFrame(
+        from: RenderedFrame,
+        to: RenderedFrame,
+        time: Double,
+        transition: MontageSettings.Transition,
+        eyeTargets: (left: CGPoint, right: CGPoint),
+        side: CGFloat
+    ) -> CIImage {
+        switch transition {
+        case .morph:
+            return MorphTransition.frame(
+                from: from.ciImage, fromMouth: from.mouth,
+                to: to.ciImage, toMouth: to.mouth,
+                eyeTargets: eyeTargets,
+                time: CGFloat(time),
+                side: side
+            )
+        default:
+            return dissolved(from: from.ciImage, to: to.ciImage, time: time)
+        }
     }
 
     /// Mélange deux frames (CIDissolveTransition), t ∈ [0,1] : 0 = from, 1 = to.
@@ -137,12 +194,15 @@ actor MontageExporter {
         to url: URL,
         frameCount: Int,
         fps: Double,
-        crossfade: Bool,
-        renderFrame: (Int) async -> CGImage?,
+        transition: MontageSettings.Transition,
+        eyeTargets: (left: CGPoint, right: CGPoint),
+        side: CGFloat,
+        renderFrame: (Int) async -> RenderedFrame?,
         onFrame: (CGImage) -> Void,
         progress: @MainActor @Sendable (Int, Int) -> Void
     ) async throws {
-        let totalImages = crossfade
+        let hasTransition = transition != .none
+        let totalImages = hasTransition
             ? frameCount + max(0, frameCount - 1) * Self.gifFadeSteps
             : frameCount
         guard let destination = CGImageDestinationCreateWithURL(
@@ -162,29 +222,31 @@ actor MontageExporter {
         }
 
         let photoDuration = 1.0 / fps
-        // délais du fondu : ~40 % du temps de la photo, réparti sur 4 pas
+        // délais de transition : ~40 % du temps de la photo, réparti sur 4 pas
         let fadeStepDelay = max(0.02, photoDuration * MontageSettings.crossfadeRatio / Double(Self.gifFadeSteps))
-        var previous: CIImage?
+        var previous: RenderedFrame?
 
         for index in 0..<frameCount {
             await progress(index, frameCount)
-            guard let cgImage = await renderFrame(index) else { continue }
-            let current = CIImage(cgImage: cgImage)
+            guard let current = await renderFrame(index) else { continue }
 
             var holdDelay = photoDuration
-            if crossfade, let previous {
+            if hasTransition, let previous {
                 for step in 1...Self.gifFadeSteps {
                     let t = Double(step) / Double(Self.gifFadeSteps + 1)
-                    let blended = dissolved(from: previous, to: current, time: t)
+                    let blended = transitionFrame(
+                        from: previous, to: current, time: t,
+                        transition: transition, eyeTargets: eyeTargets, side: side
+                    )
                     if let blendedCG = FrameRenderer.renderCGImage(blended) {
                         add(blendedCG, delay: fadeStepDelay)
                     }
                 }
                 holdDelay = max(0.02, photoDuration - Double(Self.gifFadeSteps) * fadeStepDelay)
             }
-            add(cgImage, delay: holdDelay)
+            add(current.cgImage, delay: holdDelay)
             previous = current
-            onFrame(cgImage)
+            onFrame(current.cgImage)
         }
         await progress(frameCount, frameCount)
 
@@ -200,11 +262,13 @@ actor MontageExporter {
         frameCount: Int,
         fps: Double,
         side: CGFloat,
-        crossfade: Bool,
-        renderFrame: (Int) async -> CGImage?,
+        transition: MontageSettings.Transition,
+        eyeTargets: (left: CGPoint, right: CGPoint),
+        renderFrame: (Int) async -> RenderedFrame?,
         onFrame: (CGImage) -> Void,
         progress: @MainActor @Sendable (Int, Int) -> Void
     ) async throws {
+        let hasTransition = transition != .none
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -227,11 +291,11 @@ actor MontageExporter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        // Sans fondu : 1 pas vidéo par photo. Avec fondu : ~30 pas/s vidéo,
-        // dont ~40 % du temps de chaque photo en transition depuis la
-        // précédente (CIDissolveTransition).
-        let stepsPerPhoto = crossfade ? max(2, Int((30.0 / fps).rounded())) : 1
-        let fadeSteps = crossfade
+        // Sans transition : 1 pas vidéo par photo. Avec : ~30 pas/s vidéo,
+        // dont ~40 % du temps de chaque photo en transition (fondu ou
+        // morphing) depuis la précédente.
+        let stepsPerPhoto = hasTransition ? max(2, Int((30.0 / fps).rounded())) : 1
+        let fadeSteps = hasTransition
             ? min(stepsPerPhoto - 1, max(1, Int(Double(stepsPerPhoto) * MontageSettings.crossfadeRatio)))
             : 0
         let stepDuration = 1.0 / (fps * Double(stepsPerPhoto))
@@ -256,19 +320,21 @@ actor MontageExporter {
 
         var stepIndex = 0
         var photosWritten = 0
-        var previous: CIImage?
+        var previous: RenderedFrame?
         for index in 0..<frameCount {
             await progress(index, frameCount)
-            guard let cgImage = await renderFrame(index) else { continue }
-            let current = CIImage(cgImage: cgImage)
+            guard let current = await renderFrame(index) else { continue }
 
             for step in 0..<stepsPerPhoto {
                 let image: CIImage
                 if step < fadeSteps, let previous {
                     let t = Double(step + 1) / Double(fadeSteps + 1)
-                    image = dissolved(from: previous, to: current, time: t)
+                    image = transitionFrame(
+                        from: previous, to: current, time: t,
+                        transition: transition, eyeTargets: eyeTargets, side: side
+                    )
                 } else {
-                    image = current
+                    image = current.ciImage
                 }
                 while !input.isReadyForMoreMediaData {
                     try await Task.sleep(for: .milliseconds(10))
@@ -278,7 +344,7 @@ actor MontageExporter {
             }
             previous = current
             photosWritten += 1
-            onFrame(cgImage)
+            onFrame(current.cgImage)
         }
         await progress(frameCount, frameCount)
 

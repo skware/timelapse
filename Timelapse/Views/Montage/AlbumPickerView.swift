@@ -23,6 +23,9 @@ struct AlbumPickerView: View {
     struct AlbumInfo: Identifiable, Sendable {
         let id: String
         let title: String
+        let icon: String
+        /// Collection générée par Photos (Récents, Selfies, Portraits…).
+        let isSmart: Bool
         /// nil = comptage exact en cours.
         var imageCount: Int?
     }
@@ -68,32 +71,47 @@ struct AlbumPickerView: View {
     }
 
     private var albumList: some View {
-        List(filteredAlbums) { album in
-            Button {
-                importAlbum(album)
-            } label: {
-                HStack {
-                    Label(album.title, systemImage: "rectangle.stack")
-                    Spacer()
-                    if importingAlbumID == album.id {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else if let count = album.imageCount {
-                        Text("^[\(count) photo](inflect: true)")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
+        List {
+            let smart = filteredAlbums.filter(\.isSmart)
+            let user = filteredAlbums.filter { !$0.isSmart }
+            if !smart.isEmpty {
+                Section("Collections de Photos") {
+                    ForEach(smart) { albumRow($0) }
                 }
             }
-            .disabled(album.imageCount == 0 || importingAlbumID != nil)
+            if !user.isEmpty {
+                Section("Mes albums") {
+                    ForEach(user) { albumRow($0) }
+                }
+            }
         }
         .overlay {
             if filteredAlbums.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             }
         }
+    }
+
+    private func albumRow(_ album: AlbumInfo) -> some View {
+        Button {
+            importAlbum(album)
+        } label: {
+            HStack {
+                Label(album.title, systemImage: album.icon)
+                Spacer()
+                if importingAlbumID == album.id {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let count = album.imageCount {
+                    Text("^[\(count) photo](inflect: true)")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+            }
+        }
+        .disabled(album.imageCount == 0 || importingAlbumID != nil)
     }
 
     private func importAlbum(_ album: AlbumInfo) {
@@ -114,31 +132,51 @@ struct AlbumPickerView: View {
 
     // MARK: - PhotoKit (hors MainActor)
 
-    /// Albums utilisateur + Favoris, avec compte ESTIMÉ (instantané ;
-    /// NSNotFound → nil, le compte exact arrive ensuite).
+    /// Collections intelligentes de Photos pertinentes pour des visages.
+    /// (Les albums « Personnes » de Photos ne sont pas exposés aux apps.)
+    nonisolated private static let smartSubtypes: [(PHAssetCollectionSubtype, String)] = [
+        (.smartAlbumUserLibrary, "photo.on.rectangle.angled"),   // Récents (toute la photothèque)
+        (.smartAlbumFavorites, "heart"),
+        (.smartAlbumSelfPortraits, "person.crop.square"),        // Selfies
+        (.smartAlbumDepthEffect, "person.and.background.dotted"),// Portraits
+        (.smartAlbumRecentlyAdded, "clock"),
+        (.smartAlbumLivePhotos, "livephoto"),
+    ]
+
+    /// Collections de Photos + albums utilisateur, avec compte ESTIMÉ
+    /// (instantané ; NSNotFound → nil, le compte exact arrive ensuite).
     @concurrent
     nonisolated private static func loadAlbumSummaries() async -> [AlbumInfo] {
-        var collections: [PHAssetCollection] = []
+        var albums: [AlbumInfo] = []
 
-        let favorites = PHAssetCollection.fetchAssetCollections(
-            with: .smartAlbum, subtype: .smartAlbumFavorites, options: nil
-        )
-        favorites.enumerateObjects { collection, _, _ in collections.append(collection) }
-
-        let userAlbums = PHAssetCollection.fetchAssetCollections(
-            with: .album, subtype: .any, options: nil
-        )
-        userAlbums.enumerateObjects { collection, _, _ in collections.append(collection) }
-
-        return collections.map { collection in
+        func info(_ collection: PHAssetCollection, icon: String, isSmart: Bool) -> AlbumInfo {
             AlbumInfo(
                 id: collection.localIdentifier,
                 title: collection.localizedTitle ?? "Album",
+                icon: icon,
+                isSmart: isSmart,
                 imageCount: collection.estimatedAssetCount == NSNotFound
                     ? nil
                     : collection.estimatedAssetCount
             )
         }
+
+        for (subtype, icon) in smartSubtypes {
+            let result = PHAssetCollection.fetchAssetCollections(
+                with: .smartAlbum, subtype: subtype, options: nil
+            )
+            result.enumerateObjects { collection, _, _ in
+                albums.append(info(collection, icon: icon, isSmart: true))
+            }
+        }
+
+        let userAlbums = PHAssetCollection.fetchAssetCollections(
+            with: .album, subtype: .any, options: nil
+        )
+        userAlbums.enumerateObjects { collection, _, _ in
+            albums.append(info(collection, icon: "rectangle.stack", isSmart: false))
+        }
+        return albums
     }
 
     @concurrent

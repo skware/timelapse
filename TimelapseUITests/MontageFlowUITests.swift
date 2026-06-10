@@ -95,6 +95,13 @@ final class MontageFlowUITests: XCTestCase {
             allowPhotosPermissionIfAsked()
             // les 7 dernières = 5×personne A + 2×personne B (B sera écartée)
             try selectPhotosInPicker(app, endOffsets: Array(1...7), label: "sources")
+            // l'app pousse automatiquement la liste : l'analyse s'y déroule
+            // en direct → attendre la fin puis revenir à l'éditeur
+            snap(app, "08a-live-analysis")
+            for _ in 0..<60 where app.staticTexts["Analyse…"].firstMatch.exists {
+                sleep(1)
+            }
+            app.navigationBars.buttons.firstMatch.tap()  // retour éditeur
         } else {
             let existingLink = app.buttons.matching(
                 NSPredicate(format: "label CONTAINS 'photo sélectionnée'")
@@ -122,6 +129,30 @@ final class MontageFlowUITests: XCTestCase {
         tapCenter(listLink)
         sleep(3)  // chargement des vignettes
         snap(app, "08b-source-list")
+
+        // Tri façon Tinder des photos à vérifier : garder la première via ✓
+        let reviewButton = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS 'Vérifier maintenant' OR label CONTAINS 'à trier'")
+        ).firstMatch
+        if reviewButton.waitForExistence(timeout: 3) {
+            let before = reviewButton.label
+            tapCenter(reviewButton)
+            sleep(2)
+            snap(app, "08r-review-swipe")
+            let keepButton = app.buttons["checkmark"]
+            if keepButton.waitForExistence(timeout: 3) {
+                tapCenter(keepButton)  // garder → forceInclude
+                sleep(1)
+                snap(app, "08r-after-keep")
+            }
+            if app.buttons["Fermer"].exists {
+                app.buttons["Fermer"].tap()
+            }
+            // le compte de photos à trier doit avoir diminué
+            if reviewButton.exists {
+                XCTAssertNotEqual(reviewButton.label, before, "le tri n'a pas réduit la file")
+            }
+        }
 
         // Mode « Liste » (ordre manuel). Le drag de réordonnancement
         // (appui long + glisser) a été validé manuellement et son mapping

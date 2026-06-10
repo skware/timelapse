@@ -12,6 +12,8 @@ import Photos
 
 struct TimeFaceEditorView: View {
     @Bindable var project: TimeFaceProject
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \Person.createdAt) private var people: [Person]
 
     @State private var selectedPerson: Person?
@@ -22,10 +24,15 @@ struct TimeFaceEditorView: View {
     @State private var viewModel = MontageBuilderViewModel()
     @State private var isShowingPicker = false
     @State private var isShowingAlbumPicker = false
+    @State private var isShowingSourceList = false
     @State private var isShowingResult = false
     @State private var permissionDenied = false
     /// Analyse des visages en cours après import : (fait, total). nil = aucune.
     @State private var analysisProgress: (done: Int, total: Int)?
+    /// Écriture débouncée en attente (voir persist()).
+    @State private var persistTask: Task<Void, Never>?
+    /// Badge « n écartée(s) », calculé hors main thread.
+    @State private var unrecognizedCount = 0
 
     var body: some View {
         Form {
@@ -67,6 +74,26 @@ struct TimeFaceEditorView: View {
                     }
                 }
 
+                if !sources.isEmpty {
+                    Button {
+                        isShowingSourceList = true
+                    } label: {
+                        HStack {
+                            Label {
+                                Text("^[\(sources.count) photo sélectionnée](inflect: true)")
+                            } icon: {
+                                Image(systemName: "list.bullet.rectangle")
+                            }
+                            .badge(unrecognizedCount > 0 ? "\(unrecognizedCount) écartée(s)" : nil)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                }
+
                 if let progress = analysisProgress {
                     HStack {
                         ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
@@ -75,25 +102,14 @@ struct TimeFaceEditorView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize()
                     }
-                } else if !sources.isEmpty {
-                    NavigationLink {
-                        SourcePhotoListView(
-                            sources: $sources,
-                            settings: $settings,
-                            identity: selectedPerson?.identity
-                        )
-                    } label: {
-                        Label {
-                            Text("^[\(sources.count) photo sélectionnée](inflect: true)")
-                        } icon: {
-                            Image(systemName: "list.bullet.rectangle")
-                        }
-                        .badge(unrecognizedCount > 0 ? "\(unrecognizedCount) écartée(s)" : nil)
-                    }
                 }
             }
 
-            MontageSettingsSection(settings: $settings)
+            MontageSettingsSection(
+                settings: $settings,
+                sources: sources,
+                identity: selectedPerson?.identity
+            )
         }
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -124,6 +140,13 @@ struct TimeFaceEditorView: View {
             .padding(.vertical, 10)
             .background(.ultraThinMaterial)
         }
+        .navigationDestination(isPresented: $isShowingSourceList) {
+            SourcePhotoListView(
+                sources: $sources,
+                settings: $settings,
+                identity: selectedPerson?.identity
+            )
+        }
         .sheet(isPresented: $isShowingPicker) {
             SourcePhotoPickerView { picked in
                 isShowingPicker = false
@@ -145,23 +168,65 @@ struct TimeFaceEditorView: View {
             Text("Autorisez l'accès aux photos dans Réglages > Confidentialité pour créer un montage.")
         }
         .onAppear(perform: loadFromProject)
+        .onDisappear(perform: persistNow)
         .task {
             // Anciens projets : analyse les sources jamais analysées.
             await analyzePendingSources()
         }
-        .onChange(of: selectedPerson) { persist() }
-        .onChange(of: sources) { persist() }
-        .onChange(of: settings) { persist() }
+        .onChange(of: selectedPerson) {
+            persist()
+            refreshUnrecognizedCount()
+        }
+        .onChange(of: sources) {
+            persist()
+            refreshUnrecognizedCount()
+            // Couvre les ajouts faits depuis la liste (« + » photos/album) ;
+            // analyzePendingSources est réentrant-safe (guard + boucle).
+            Task { await analyzePendingSources() }
+        }
+        .onChange(of: settings) {
+            persist()
+            refreshUnrecognizedCount()
+        }
+        // L'app passe en arrière-plan (ou va être tuée) pendant que l'éditeur
+        // est recouvert (liste des photos, tri Tinder…) : écrire tout de
+        // suite — onDisappear ne suffit pas, il ne se déclenche pas dans ce cas.
+        .onChange(of: scenePhase) {
+            if scenePhase != .active { persistNow() }
+        }
     }
 
-    /// Nombre de photos analysées dont aucun visage ne dépasse le seuil
-    /// pour la personne courante (elles seront écartées du montage).
-    private var unrecognizedCount: Int {
-        guard let identity = selectedPerson?.identity else { return 0 }
-        return sources.count { source in
+    /// Recalcule le badge « n écartée(s) » hors du main thread (le matching
+    /// par photo est trop coûteux pour un computed appelé à chaque render).
+    private func refreshUnrecognizedCount() {
+        guard let identity = selectedPerson?.identity else {
+            unrecognizedCount = 0
+            return
+        }
+        let snapshot = sources
+        let threshold = settings.matchThreshold
+        let minCentering = settings.effectiveMinCentering
+        Task {
+            unrecognizedCount = await Self.discardedCount(
+                sources: snapshot, identity: identity,
+                threshold: threshold, minCentering: minCentering
+            )
+        }
+    }
+
+    @concurrent
+    nonisolated private static func discardedCount(
+        sources: [SourcePhoto],
+        identity: PersonIdentity,
+        threshold: Float,
+        minCentering: Double
+    ) async -> Int {
+        sources.count { source in
             guard source.analysis != nil else { return false }
+            guard source.forceInclude != true else { return false }
             guard let best = source.bestMatch(identity: identity) else { return true }
-            return best.score < settings.matchThreshold
+            return best.score < threshold
+                || best.face.geometry.centeringScore < minCentering
         }
     }
 
@@ -177,7 +242,9 @@ struct TimeFaceEditorView: View {
         }
     }
 
-    /// Remplace la sélection en conservant les analyses des photos connues.
+    /// Remplace la sélection en conservant les analyses des photos connues,
+    /// puis ouvre la liste des photos : l'analyse s'y déroule en direct
+    /// (spinner puis verdict photo par photo).
     private func replaceSources(with picked: [SourcePhoto]) {
         guard !picked.isEmpty else { return }
         let known = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.analysis) })
@@ -186,27 +253,36 @@ struct TimeFaceEditorView: View {
             source.analysis = known[source.id] ?? nil
             return source
         }
-        Task { await analyzePendingSources() }
+        isShowingSourceList = true  // l'analyse démarre via onChange(of: sources)
     }
 
     /// Détection + embeddings des photos pas encore analysées (à l'import,
     /// pour que la génération n'ait plus qu'à aligner et encoder).
+    /// Réentrant-safe : une seule passe à la fois, et la boucle ramasse les
+    /// photos ajoutées (depuis la liste) pendant qu'une analyse tournait.
     private func analyzePendingSources() async {
-        let pending = sources.filter { $0.analysis == nil }
-        guard !pending.isEmpty, analysisProgress == nil else { return }
-        analysisProgress = (0, pending.count)
+        guard analysisProgress == nil else { return }
+        let firstPending = sources.filter { $0.analysis == nil }
+        guard !firstPending.isEmpty else { return }
+        analysisProgress = (0, firstPending.count)  // claim AVANT le defer
         defer { analysisProgress = nil }
 
-        // closure typée explicitement : la trailing closure combinée aux
-        // paramètres par défaut fait échouer l'inférence en Swift 6
-        let onProgress: @MainActor @Sendable (Int, Int) -> Void = { done, total in
-            analysisProgress = (done, total)
-        }
-        let analyses = await FaceProcessingPipeline.shared.analyzeSources(pending, progress: onProgress)
-        sources = sources.map { source in
-            var source = source
-            if source.analysis == nil { source.analysis = analyses[source.id] }
-            return source
+        while true {
+            let pending = sources.filter { $0.analysis == nil }
+            guard !pending.isEmpty else { break }
+            analysisProgress = (0, pending.count)
+
+            // closure typée explicitement : la trailing closure combinée aux
+            // paramètres par défaut fait échouer l'inférence en Swift 6
+            let onProgress: @MainActor @Sendable (Int, Int) -> Void = { done, total in
+                analysisProgress = (done, total)
+            }
+            let analyses = await FaceProcessingPipeline.shared.analyzeSources(pending, progress: onProgress)
+            sources = sources.map { source in
+                var source = source
+                if source.analysis == nil { source.analysis = analyses[source.id] }
+                return source
+            }
         }
     }
 
@@ -217,15 +293,56 @@ struct TimeFaceEditorView: View {
         sources = project.sources
         settings = project.settings
         isLoaded = true
+        refreshUnrecognizedCount()
     }
 
-    /// Sauvegarde automatique de toute modification dans le projet.
+    /// Sauvegarde automatique, DÉBOUNCÉE : l'encodage JSON des sources
+    /// (embeddings inclus — vite des Mo) se fait hors du main thread, et
+    /// les mutations rapprochées (swipes successifs) ne déclenchent qu'une
+    /// seule écriture — sinon chaque swipe gèle l'UI.
     private func persist() {
         guard isLoaded else { return }
+        persistTask?.cancel()
+        let sourcesSnapshot = sources
+        let settingsSnapshot = settings
+        persistTask = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await write(sources: sourcesSnapshot, settings: settingsSnapshot)
+        }
+    }
+
+    /// Écriture immédiate (sortie de l'écran) : ne pas perdre un debounce en vol.
+    private func persistNow() {
+        guard isLoaded else { return }
+        persistTask?.cancel()
+        let sourcesSnapshot = sources
+        let settingsSnapshot = settings
+        persistTask = Task {
+            await write(sources: sourcesSnapshot, settings: settingsSnapshot)
+        }
+    }
+
+    private func write(sources: [SourcePhoto], settings: MontageSettings) async {
+        let encoded = await Self.encode(sources: sources, settings: settings)
         project.person = selectedPerson
-        project.sources = sources
-        project.settings = settings
+        project.sourcesData = encoded.sources
+        project.settingsData = encoded.settings
         project.updatedAt = Date()
+        // Commit explicite : l'autosave SwiftData n'écrit sur disque que sur
+        // certains événements de cycle de vie — une app quittée depuis l'écran
+        // de tri perdrait les décisions (photos retirées/forcées).
+        try? modelContext.save()
+    }
+
+    /// Encodage JSON sur l'executor global — jamais sur le main thread.
+    @concurrent
+    nonisolated private static func encode(
+        sources: [SourcePhoto],
+        settings: MontageSettings
+    ) async -> (sources: Data?, settings: Data?) {
+        let encoder = JSONEncoder()
+        return (try? encoder.encode(sources), try? encoder.encode(settings))
     }
 
     /// Raison pour laquelle « Générer » est indisponible (nil = prêt).

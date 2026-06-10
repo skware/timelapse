@@ -96,6 +96,70 @@ struct AspectFillMapperTests {
         #expect(abs(tilted.tiltDegrees(imageAspectRatio: 2) - 26.565) < 0.01)
     }
 
+    /// Centrage : 100 % au centre, ~0 % dans un coin, intermédiaire sinon.
+    @Test func centeringScore() {
+        func geometry(eyesAt center: CGPoint) -> ReferenceFaceGeometry {
+            ReferenceFaceGeometry(
+                boundingBox: .zero,
+                subjectLeftEye: CGPoint(x: center.x + 0.05, y: center.y),
+                subjectRightEye: CGPoint(x: center.x - 0.05, y: center.y)
+            )
+        }
+        #expect(abs(geometry(eyesAt: CGPoint(x: 0.5, y: 0.5)).centeringScore - 1) < 1e-9)
+        #expect(geometry(eyesAt: CGPoint(x: 0.02, y: 0.02)).centeringScore < 0.1)
+        let halfway = geometry(eyesAt: CGPoint(x: 0.75, y: 0.5)).centeringScore
+        #expect(halfway > 0.5 && halfway < 0.9)
+    }
+
+    /// Le matching écarte les visages trop décentrés (raison dédiée).
+    @Test func matchSkipsOffCenterFaces() {
+        let centered = ReferenceFaceGeometry(
+            boundingBox: .zero,
+            subjectLeftEye: CGPoint(x: 0.55, y: 0.5),
+            subjectRightEye: CGPoint(x: 0.45, y: 0.5)
+        )
+        let cornered = ReferenceFaceGeometry(
+            boundingBox: .zero,
+            subjectLeftEye: CGPoint(x: 0.1, y: 0.1),
+            subjectRightEye: CGPoint(x: 0.05, y: 0.1)
+        )
+        let embedding = EmbeddingCodec.encode([1, 0])
+        func source(_ id: String, _ geometry: ReferenceFaceGeometry) -> SourcePhoto {
+            SourcePhoto(
+                id: id, creationDate: nil, selectionIndex: 0,
+                analysis: SourceFaceAnalysis(
+                    faces: [AnalyzedFace(geometry: geometry, embedding: embedding)],
+                    aspectRatio: 1
+                )
+            )
+        }
+        let identity = PersonIdentity(prototype: [1, 0], referenceEmbeddings: [])
+
+        let result = FaceProcessingPipeline.match(
+            sources: [source("centre", centered), source("coin", cornered)],
+            identity: identity,
+            threshold: 0.45,
+            minCentering: 0.5
+        )
+        #expect(result.matched.map(\.id) == ["centre"])
+        #expect(result.skipped.count == 1)
+        if case .offCenter = result.skipped.first?.reason {} else {
+            Issue.record("raison attendue : offCenter — obtenu \(String(describing: result.skipped.first?.reason))")
+        }
+
+        // Gardée manuellement (swipe) : incluse malgré le centrage
+        var forced = source("coin", cornered)
+        forced.forceInclude = true
+        let forcedResult = FaceProcessingPipeline.match(
+            sources: [forced],
+            identity: identity,
+            threshold: 0.45,
+            minCentering: 0.5
+        )
+        #expect(forcedResult.matched.map(\.id) == ["coin"])
+        #expect(forcedResult.skipped.isEmpty)
+    }
+
     /// Orientation gauche/droite dérivée du yaw.
     @Test func faceOrientationFromYaw() {
         func geometry(yaw: Double?) -> ReferenceFaceGeometry {

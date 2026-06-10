@@ -20,6 +20,9 @@ nonisolated struct ReferenceFaceGeometry: Codable, Sendable, Equatable {
     /// Yaw Vision en degrés (rotation gauche/droite, 0 = de face) —
     /// absent sur les analyses antérieures.
     var yawDegrees: Double?
+    /// Qualité de capture Vision (0–1) : netteté, exposition, occlusion et
+    /// pose agrégées — absente sur les analyses antérieures.
+    var captureQuality: Float?
 
     init(
         boundingBox: CGRect,
@@ -27,7 +30,8 @@ nonisolated struct ReferenceFaceGeometry: Codable, Sendable, Equatable {
         subjectRightEye: CGPoint,
         mouthCenter: CGPoint? = nil,
         mouthSize: CGSize? = nil,
-        yawDegrees: Double? = nil
+        yawDegrees: Double? = nil,
+        captureQuality: Float? = nil
     ) {
         self.boundingBox = boundingBox
         self.subjectLeftEye = subjectLeftEye
@@ -35,6 +39,7 @@ nonisolated struct ReferenceFaceGeometry: Codable, Sendable, Equatable {
         self.mouthCenter = mouthCenter
         self.mouthSize = mouthSize
         self.yawDegrees = yawDegrees
+        self.captureQuality = captureQuality
     }
 
     /// Orientation lisible du visage, dérivée du yaw.
@@ -63,6 +68,35 @@ nonisolated struct ReferenceFaceGeometry: Codable, Sendable, Equatable {
         if magnitude < 12 { return .frontal }
         if magnitude < 50 { return yawDegrees > 0 ? .threeQuarterLeft : .threeQuarterRight }
         return yawDegrees > 0 ? .profileLeft : .profileRight
+    }
+
+    /// Centrage du visage dans l'image : 1 = centre des yeux au centre de la
+    /// photo, 0 = dans un coin (distance normalisée par la demi-diagonale).
+    /// Un visage excentré laisse des bords noirs après alignement.
+    var centeringScore: Double {
+        let centerX = (subjectLeftEye.x + subjectRightEye.x) / 2
+        let centerY = (subjectLeftEye.y + subjectRightEye.y) / 2
+        let distance = Double(hypot(centerX - 0.5, centerY - 0.5)) / (0.5 * Double(2).squareRoot())
+        return max(0, min(1, 1 - distance))
+    }
+
+    /// Note globale de la photo pour le montage, 0–1 : qualité de capture
+    /// Vision pondérée par le centrage, la frontalité et la taille du visage.
+    /// nil si la qualité n'a pas été capturée (analyses antérieures —
+    /// ré-analyser la photo pour l'obtenir).
+    func qualityScore(imageAspectRatio: CGFloat) -> Double? {
+        guard let captureQuality else { return nil }
+        // Distance inter-yeux en fraction de la LARGEUR de l'image : un
+        // visage trop petit donne une frame médiocre une fois zoomée.
+        let dx = subjectLeftEye.x - subjectRightEye.x
+        let dy = (subjectLeftEye.y - subjectRightEye.y) / max(imageAspectRatio, 0.01)
+        let sizeComponent = min(Double(hypot(dx, dy)) / 0.05, 1)
+        // De face = 1, ≥ 45° = 0 ; yaw inconnu = supposé de face.
+        let yawComponent = yawDegrees.map { 1 - min(abs($0), 45) / 45 } ?? 1
+        return 0.5 * Double(captureQuality)
+             + 0.2 * centeringScore
+             + 0.2 * yawComponent
+             + 0.1 * sizeComponent
     }
 
     /// Inclinaison du visage par rapport à la verticale, en degrés (ligne des
